@@ -26,25 +26,38 @@ func (e *AlreadyRunning) Error() string { return Format(e.Live) }
 
 func path() string { return filepath.Join(config.Dir(), "http.json") }
 
-// Find returns the recorded server when it is still alive.
+// Find returns the recorded server when it is still alive, cleaning stale state if dead.
 func Find(cfg *config.Config) *Live {
+	return inspect(cfg, true)
+}
+
+// Inspect returns the recorded server when it is still alive without deleting or modifying any file on disk.
+func Inspect(cfg *config.Config) *Live {
+	return inspect(cfg, false)
+}
+
+func inspect(cfg *config.Config, cleanStale bool) *Live {
 	me := os.Getpid()
 	recorded := read()
 	if recorded != nil && recorded.PID != me && serving(*recorded) {
 		return recorded
 	}
-	if recorded != nil && !serving(*recorded) {
+	if recorded != nil && !serving(*recorded) && cleanStale {
 		Clear(true)
 	}
 	if cfg == nil {
 		return nil
 	}
-	pid := ListenerPID(cfg.ListenPort)
+	port := cfg.ListenPort
+	if cfg.Connect == "https" && port == 0 {
+		port = config.DefaultHTTPSPort
+	}
+	pid := ListenerPID(port)
 	if pid == 0 || pid == me || !IsOurs(pid) {
 		return nil
 	}
 	endpoint := config.ResolveEndpoint(*cfg)
-	return &Live{PID: pid, ListenHost: endpoint.ListenHost, ListenPort: cfg.ListenPort, MCPURLs: endpoint.MCPURLs}
+	return &Live{PID: pid, ListenHost: endpoint.ListenHost, ListenPort: port, MCPURLs: endpoint.MCPURLs}
 }
 
 // Record writes http.json for this process.

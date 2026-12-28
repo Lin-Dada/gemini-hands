@@ -8,6 +8,7 @@ import (
 	"flag"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -411,6 +412,100 @@ func TestYoloFlagsAndStartupFormatting(t *testing.T) {
 		help := i18n.TLang(lang, "cli.help", nil)
 		if !strings.Contains(help, "GEMINI_HANDS_SANDBOX_HIDE_SECRETS=1") {
 			t.Fatalf("cli.help (%s) missing GEMINI_HANDS_SANDBOX_HIDE_SECRETS=1", lang)
+		}
+	}
+}
+
+func TestInitConfigSetURLAndBannerHTTPS(t *testing.T) {
+	home := t.TempDir()
+	ws := t.TempDir()
+	t.Setenv("GEMINI_HANDS_HOME", home)
+	t.Setenv("GEMINI_SPACE_HOME", "")
+	t.Setenv("HOME", home)
+
+	// 1. Custom HTTPS port on init MUST be rejected.
+	var errBuf bytes.Buffer
+	if code := runInitWithOutput([]string{"--connect", "https", "--domain", "mcp.example.com", "--port", "8443", "--workspace", ws}, &errBuf); code == 0 {
+		t.Fatalf("expected init --connect https --port 8443 to fail")
+	}
+	if !strings.Contains(errBuf.String(), "443") {
+		t.Fatalf("expected port 443 error message, got: %s", errBuf.String())
+	}
+
+	// 2. Non-interactive init writes config without requesting certificates or creating certmagic/.
+	origStdout := os.Stdout
+	r1, w1, _ := os.Pipe()
+	os.Stdout = w1
+	code := runInit([]string{
+		"--connect", "https",
+		"--domain", "mcp.example.com",
+		"--staging",
+		"--acme-email", "ops@example.com",
+		"--workspace", ws,
+	})
+	_ = w1.Close()
+	os.Stdout = origStdout
+	out1Bytes, _ := io.ReadAll(r1)
+	_ = r1.Close()
+	out1 := string(out1Bytes)
+	if code != 0 {
+		t.Fatalf("init --connect https failed: code=%d out=%s", code, out1)
+	}
+	if strings.Contains(out1, "http://127.0.0.1:443") {
+		t.Fatalf("init output leaked plaintext 127.0.0.1:443 URL:\n%s", out1)
+	}
+	if !strings.Contains(out1, "https://mcp.example.com/mcp") {
+		t.Fatalf("init output missing https MCP URL:\n%s", out1)
+	}
+	if _, err := os.Stat(filepath.Join(home, "certmagic")); !os.IsNotExist(err) {
+		t.Fatalf("init must not create certmagic directory or obtain certificates, stat err=%v", err)
+	}
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("Load config: %v", err)
+	}
+	if cfg.Connect != "https" || cfg.ListenPort != 443 || cfg.PublicBaseURL != "https://mcp.example.com" || !cfg.HTTPSStaging || cfg.ACMEEmail != "ops@example.com" {
+		t.Fatalf("unexpected saved https config: %+v", cfg)
+	}
+
+	// 3. `gemini-hands url` outputs https://mcp.example.com/mcp cleanly.
+	r2, w2, _ := os.Pipe()
+	os.Stdout = w2
+	urlCode := runURL()
+	_ = w2.Close()
+	os.Stdout = origStdout
+	urlBytes, _ := io.ReadAll(r2)
+	_ = r2.Close()
+	if urlCode != 0 || strings.TrimSpace(string(urlBytes)) != "https://mcp.example.com/mcp" {
+		t.Fatalf("unexpected url output (code=%d): %q", urlCode, string(urlBytes))
+	}
+
+	// 4. `config set` updates domain & staging.
+	if c := runConfigSet([]string{"domain=api.example.com", "staging=false"}); c != 0 {
+		t.Fatalf("config set domain/staging failed: %d", c)
+	}
+	updated, err := config.Load()
+	if err != nil || updated.PublicBaseURL != "https://api.example.com" || updated.HTTPSStaging {
+		t.Fatalf("unexpected updated config: %+v err=%v", updated, err)
+	}
+
+	// 5. `printEndpointBanner` for https mode prints TLS-ALPN-01 & Cert Storage without http://127.0.0.1:443.
+	var banner bytes.Buffer
+	printEndpointBanner(&banner, cfg, "0.0.0.0", 443, tunnel.CloudflareSettings{})
+	bText := banner.String()
+	if strings.Contains(bText, "http://") {
+		t.Fatalf("https endpoint banner leaked plaintext http:// URL:\n%s", bText)
+	}
+	for _, want := range []string{
+		"Native HTTPS Endpoint Ready (CertMagic — Let's Encrypt Staging)",
+		"Public Domain:   mcp.example.com",
+		"Public MCP URL:  https://mcp.example.com/mcp",
+		"Web Console:     https://mcp.example.com/web",
+		"HTTPS Listen:    0.0.0.0:443",
+	} {
+		if !strings.Contains(bText, want) {
+			t.Fatalf("https banner missing %q:\n%s", want, bText)
 		}
 	}
 }

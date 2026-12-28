@@ -34,6 +34,7 @@ const (
 	zoneMode
 	zoneField
 	zoneButton
+	zoneStaging
 )
 
 type bodyHit struct {

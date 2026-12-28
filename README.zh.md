@@ -65,6 +65,7 @@ make build
 |---|---|---|
 | Tailscale Funnel | `tailscale` | 固定的 `https://机器名.ts.net/mcp` |
 | Cloudflare | `cloudflare` | 临时的 `https://xxxx.trycloudflare.com/mcp`（每次启动主机名会变）。Named Tunnel 可以固定地址 |
+| 原生公网 HTTPS | `https` | 你的 `https://域名/mcp`（单二进制直接监听 443，内置 CertMagic 自动签发与续签证书） |
 | 只给本机 | `local` | 连不过来。用 `http://127.0.0.1:7676/mcp` 或 stdio |
 | 自己的 HTTPS 反代 | `public` | 你的 `https://域名/mcp` |
 
@@ -167,7 +168,7 @@ gemini-hands config set language=zh    # 界面语言；默认英文
 
 | 文档 | 内容 |
 |---|---|
-| [接到 Gemini](docs/connect.zh.md) | 四种接法、Tailscale Funnel 首次授权、Cloudflare 临时/命名隧道、Gemini Connector 说明、审计页 |
+| [接到 Gemini](docs/connect.zh.md) | 五种接法、原生 HTTPS + systemd 部署、Tailscale Funnel 首次授权、Cloudflare 临时/命名隧道、审计页 |
 | [工具](docs/tools.zh.md) | 完整 MCP 工具目录、Code Mode、会话内存、计划、工作区索引 |
 | [安全](docs/security.zh.md) | 工作区隔离、Seatbelt / bubblewrap / WSL、隐藏家目录与密钥的可选开关、破坏性命令护栏、OAuth、CORS、请求日志 |
 | [命令行参考](docs/reference.zh.md) | 命令、参数、配置字段、环境变量、进程和端口 |

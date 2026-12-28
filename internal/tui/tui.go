@@ -1,8 +1,10 @@
 // Package tui is the terminal setup screen built with Bubble Tea and Lip Gloss.
-// It provides a home screen, a configuration form with validation, and a done screen after save-only.
+// It provides a home screen, a configuration form with validation, a multi-step
+// native HTTPS onboarding wizard, and a done screen after save-only.
 package tui
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
@@ -18,7 +21,9 @@ import (
 
 	"github.com/luckfu/gemini-hands/internal/auth"
 	"github.com/luckfu/gemini-hands/internal/config"
+	"github.com/luckfu/gemini-hands/internal/httpsmode"
 	"github.com/luckfu/gemini-hands/internal/i18n"
+	"github.com/luckfu/gemini-hands/internal/instance"
 	"github.com/luckfu/gemini-hands/internal/setup"
 )
 
@@ -26,7 +31,16 @@ const (
 	scrHome = iota
 	scrForm
 	scrDone
+	scrHTTPSEnv
+	scrHTTPSDomain
+	scrHTTPSDNS
 )
+
+// EnvProbeFunc inspects local host environment readiness for native HTTPS mode.
+type EnvProbeFunc func(domain string, staging bool, workspace string) httpsmode.EnvReport
+
+// DNSProbeFunc inspects A/AAAA DNS records for native HTTPS mode.
+type DNSProbeFunc func(domain, expectedIP string) httpsmode.DNSCheck
 
 // Model is the setup screen implementing tea.Model. Tests drive it with Key or Update and read View.
 type Model struct {
@@ -35,13 +49,19 @@ type Model struct {
 	language     string
 	langIndex    int
 	mode         int
-	inputs       [3]textinput.Model
+	inputs       [4]textinput.Model // 0=port, 1=workspace, 2=url/domain, 3=target public IP
 	focus        int
 	button       int
 	errText      string
 	back         bool
 	hold         int
 	listenHost   string
+	acmeEmail    string
+	stagingIndex int // 0=production, 1=staging
+	httpsEnv     httpsmode.EnvReport
+	httpsDNS     httpsmode.DNSCheck
+	envProbe     EnvProbeFunc
+	dnsProbe     DNSProbeFunc
 	saved        *setup.Result
 	done         bool
 	result       *setup.Result
@@ -61,17 +81,24 @@ func NewModel(existing *config.Config, edit bool) *Model {
 		hold:     config.DefaultHold,
 		language: i18n.Current(),
 		renderer: r,
-		inputs: [3]textinput.Model{
+		inputs: [4]textinput.Model{
 			newConfiguredInput(r, 16),
 			newConfiguredInput(r, 512),
 			newConfiguredInput(r, 512),
+			newConfiguredInput(r, 128),
 		},
 	}
+	m.envProbe = defaultEnvProbe
+	m.dnsProbe = defaultDNSProbe
 	if existing != nil {
 		if existing.HoldMs != 0 {
 			m.hold = existing.HoldMs
 		}
 		m.listenHost = existing.ListenHost
+		m.acmeEmail = existing.ACMEEmail
+		if existing.HTTPSStaging {
+			m.stagingIndex = 1
+		}
 		i18n.ApplyConfig(existing.Language)
 		m.language = existing.Language
 	}
@@ -85,6 +112,39 @@ func NewModel(existing *config.Config, edit bool) *Model {
 		m.syncFocus()
 	}
 	return m
+}
+
+// SetHTTPSProbes injects deterministic environment and DNS probes (used by automated tests).
+func (m *Model) SetHTTPSProbes(envFn EnvProbeFunc, dnsFn DNSProbeFunc) {
+	if envFn != nil {
+		m.envProbe = envFn
+	}
+	if dnsFn != nil {
+		m.dnsProbe = dnsFn
+	}
+}
+
+func defaultEnvProbe(domain string, staging bool, workspace string) httpsmode.EnvReport {
+	var cfg *config.Config
+	if loaded, err := config.Load(); err == nil {
+		cfg = &loaded
+	}
+	return httpsmode.CheckEnvironment(httpsmode.EnvCheckOptions{
+		ListenHost:  "0.0.0.0",
+		HTTPSPort:   config.DefaultHTTPSPort,
+		HTTPPort:    config.DefaultHTTPChallengePort,
+		Workspace:   workspace,
+		Domain:      domain,
+		Staging:     staging,
+		ReadOnly:    false,
+		RunningSelf: instance.Inspect(cfg),
+	})
+}
+
+func defaultDNSProbe(domain, expectedIP string) httpsmode.DNSCheck {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	return httpsmode.CheckDNS(ctx, nil, domain, expectedIP)
 }
 
 // Run draws the setup screen on a terminal and returns the saved result.
@@ -168,6 +228,12 @@ func (m *Model) updateKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.keyHome(msg)
 	case scrDone:
 		m.keyDone(msg)
+	case scrHTTPSEnv:
+		m.keyHTTPSEnv(msg)
+	case scrHTTPSDomain:
+		m.keyHTTPSDomain(msg)
+	case scrHTTPSDNS:
+		m.keyHTTPSDNS(msg)
 	default:
 		m.keyForm(msg)
 	}
@@ -211,12 +277,30 @@ func (m *Model) activateHit(box hitBox) (tea.Model, tea.Cmd) {
 		m.focus = 1
 		m.setModeIndex(box.index)
 		m.syncFocus()
-	case zoneField:
-		if m.modeName() == "local" && box.index == 2 {
-			return m, nil
+	case zoneStaging:
+		if m.top() == scrHTTPSDomain {
+			m.focus = 1
+			m.setStagingIndex(box.index)
+			m.syncFocus()
 		}
-		m.focus = 2 + box.index
-		m.syncFocus()
+	case zoneField:
+		switch m.top() {
+		case scrHTTPSEnv:
+			m.focus = 0
+			m.syncFocus()
+		case scrHTTPSDomain:
+			m.focus = 0
+			m.syncFocus()
+		default:
+			if m.modeName() == "local" && box.index == 2 {
+				return m, nil
+			}
+			if m.modeName() == "https" && box.index == 0 {
+				return m, nil
+			}
+			m.focus = 2 + box.index
+			m.syncFocus()
+		}
 	case zoneButton:
 		switch m.top() {
 		case scrHome:
@@ -225,6 +309,21 @@ func (m *Model) activateHit(box hitBox) (tea.Model, tea.Cmd) {
 		case scrDone:
 			m.button = box.index % 2
 			m.finish(m.button == 0)
+		case scrHTTPSEnv:
+			m.focus = 1
+			m.button = box.index % 3
+			m.syncFocus()
+			m.activateHTTPSEnvButton()
+		case scrHTTPSDomain:
+			m.focus = 2
+			m.button = box.index % 3
+			m.syncFocus()
+			m.activateHTTPSDomainButton()
+		case scrHTTPSDNS:
+			m.focus = 0
+			m.button = box.index % 4
+			m.syncFocus()
+			m.activateHTTPSDNSButton()
 		default:
 			m.focus = 5
 			m.button = box.index % 3
@@ -239,7 +338,6 @@ func (m *Model) activateHit(box hitBox) (tea.Model, tea.Cmd) {
 }
 
 // SetSize updates the viewport width and height used by View.
-// Non-positive dimensions reset that axis to automatic/unsized behavior.
 func (m *Model) SetSize(width, height int) {
 	if width < 0 {
 		width = 0
@@ -265,7 +363,6 @@ func (m *Model) Result() *setup.Result { return m.result }
 
 // Key applies one key. Named keys are up, down, left, right, tab, shift+tab,
 // enter, space, backspace, delete, home, end, pgup, pgdown, esc, and ctrl+c.
-// Anything else is inserted into the focused field.
 func (m *Model) Key(key string) {
 	if m.done || key == "" {
 		return
@@ -312,7 +409,7 @@ func keyStringToMsg(key string) tea.KeyMsg {
 	}
 }
 
-// View implements tea.Model and renders the current screen with the Python strings and widget order.
+// View implements tea.Model and renders the current screen.
 func (m *Model) View() string {
 	view, boxes := m.renderScreen()
 	m.hitBoxes = boxes
@@ -325,6 +422,12 @@ func (m *Model) renderScreen() (string, []hitBox) {
 		return m.renderHome()
 	case scrDone:
 		return m.renderDone()
+	case scrHTTPSEnv:
+		return m.renderHTTPSEnv()
+	case scrHTTPSDomain:
+		return m.renderHTTPSDomain()
+	case scrHTTPSDNS:
+		return m.renderHTTPSDNS()
 	default:
 		return m.renderForm()
 	}
@@ -442,22 +545,30 @@ func (m *Model) keyForm(msg tea.KeyMsg) {
 	}
 
 	if slot := m.fieldIndex(); slot >= 0 {
-		before := m.inputs[slot].Value()
-		posBefore := m.inputs[slot].Position()
-		updated, _ := m.inputs[slot].Update(msg)
-		m.inputs[slot] = updated
-		if updated.Value() != before {
-			m.errText = ""
-			m.scrollManual = false
-		} else if updated.Position() != posBefore {
-			m.scrollManual = false
-		}
+		m.updateInputSlot(slot, msg)
+	}
+}
+
+func (m *Model) updateInputSlot(slot int, msg tea.KeyMsg) {
+	before := m.inputs[slot].Value()
+	posBefore := m.inputs[slot].Position()
+	updated, _ := m.inputs[slot].Update(msg)
+	m.inputs[slot] = updated
+	if updated.Value() != before {
+		m.errText = ""
+		m.scrollManual = false
+	} else if updated.Position() != posBefore {
+		m.scrollManual = false
 	}
 }
 
 func (m *Model) activateFormButton() {
 	switch m.button {
 	case 0:
+		if m.modeName() == "https" {
+			m.enterHTTPSWizard()
+			return
+		}
 		m.save(true)
 	case 1:
 		m.save(false)
@@ -482,6 +593,7 @@ func (m *Model) openForm(back bool) {
 	m.language = "en"
 	m.langIndex = 1
 	m.mode = 0
+	m.stagingIndex = 0
 	portVal := setup.DefaultPortText(m.existing)
 	wsVal := setup.DefaultWorkspaceText(m.existing)
 	urlVal := ""
@@ -495,7 +607,15 @@ func (m *Model) openForm(back bool) {
 				m.mode = i
 			}
 		}
-		urlVal = m.existing.PublicBaseURL
+		if m.existing.Connect == "https" {
+			urlVal = m.existing.HTTPSDomain()
+			portVal = strconv.Itoa(config.DefaultHTTPSPort)
+			if m.existing.HTTPSStaging {
+				m.stagingIndex = 1
+			}
+		} else {
+			urlVal = m.existing.PublicBaseURL
+		}
 	}
 	m.inputs[0].SetValue(portVal)
 	m.inputs[0].CursorEnd()
@@ -503,6 +623,7 @@ func (m *Model) openForm(back bool) {
 	m.inputs[1].CursorEnd()
 	m.inputs[2].SetValue(urlVal)
 	m.inputs[2].CursorEnd()
+	m.inputs[3].SetValue("")
 
 	m.scrollTop = 0
 	m.scrollManual = false
@@ -527,13 +648,19 @@ func (m *Model) goBack() {
 }
 
 func (m *Model) save(start bool) {
-	cfg, err := setup.FromForm(
+	portVal := m.inputs[0].Value()
+	if m.modeName() == "https" {
+		portVal = strconv.Itoa(config.DefaultHTTPSPort)
+	}
+	cfg, err := setup.FromFormWithHTTPS(
 		m.modeName(),
-		m.inputs[0].Value(),
+		portVal,
 		m.inputs[2].Value(),
 		m.inputs[1].Value(),
 		m.language,
 		m.hold,
+		m.modeName() == "https" && m.stagingIndex == 1,
+		m.acmeEmail,
 	)
 	if err != nil {
 		m.errText = err.Error()
@@ -586,9 +713,6 @@ func (m *Model) finishExisting(start bool) {
 
 func (m *Model) syncFocus() {
 	activeSlot := m.fieldIndex()
-	if m.top() != scrForm {
-		activeSlot = -1
-	}
 	for i := range m.inputs {
 		if i == activeSlot {
 			_ = m.inputs[i].Focus()
@@ -601,6 +725,7 @@ func (m *Model) syncFocus() {
 func (m *Model) syncPlaceholders() {
 	m.inputs[1].Placeholder = i18n.TLang(m.language, "form.workspace_placeholder", nil)
 	m.inputs[2].Placeholder = setup.URLPlaceholder(m.modeName(), m.language)
+	m.inputs[3].Placeholder = i18n.TLang(m.language, "https.ip_placeholder", nil)
 }
 
 func (m *Model) headerLines(title string, contentWidth int) []string {
@@ -668,7 +793,9 @@ func (m *Model) renderDone() (string, []hitBox) {
 func (m *Model) renderForm() (string, []hitBox) {
 	lang := m.language
 	r := ensureRenderer(m.renderer)
-	remote := m.modeName() != "local"
+	mode := m.modeName()
+	remote := mode != "local"
+	isHTTPS := mode == "https"
 	_, contentWidth := layoutMetrics(m.width)
 
 	header := m.headerLines(i18n.TLang(lang, "form.title", nil), contentWidth)
@@ -712,10 +839,14 @@ func (m *Model) renderForm() (string, []hitBox) {
 	body = append(body, "")
 
 	secStart[2] = len(body)
-	body = append(body, styleLines(wrapPlain(i18n.TLang(lang, "form.port", nil), contentWidth), labelStyle)...)
-	portStart := len(body)
-	body = append(body, strings.Split(renderInputBox(r, m.inputs[0], m.focus == 2, contentWidth), "\n")...)
-	bodyHits = append(bodyHits, bodyHit{zone: zoneField, index: 0, y0: portStart, y1: len(body)})
+	if isHTTPS {
+		body = append(body, styleLines(wrapPlain(i18n.TLang(lang, "form.port_locked_https", nil), contentWidth), mutedStyle)...)
+	} else {
+		body = append(body, styleLines(wrapPlain(i18n.TLang(lang, "form.port", nil), contentWidth), labelStyle)...)
+		portStart := len(body)
+		body = append(body, strings.Split(renderInputBox(r, m.inputs[0], m.focus == 2, contentWidth), "\n")...)
+		bodyHits = append(bodyHits, bodyHit{zone: zoneField, index: 0, y0: portStart, y1: len(body)})
+	}
 	secEnd[2] = len(body)
 
 	secStart[3] = len(body)
@@ -730,7 +861,7 @@ func (m *Model) renderForm() (string, []hitBox) {
 	if remote {
 		body = append(body, "")
 		secStart[4] = len(body)
-		body = append(body, styleLines(wrapPlain(setup.URLLabel(m.modeName(), lang), contentWidth), labelStyle)...)
+		body = append(body, styleLines(wrapPlain(setup.URLLabel(mode, lang), contentWidth), labelStyle)...)
 		urlStart := len(body)
 		body = append(body, strings.Split(renderInputBox(r, m.inputs[2], m.focus == 4, contentWidth), "\n")...)
 		bodyHits = append(bodyHits, bodyHit{zone: zoneField, index: 2, y0: urlStart, y1: len(body)})
@@ -739,7 +870,7 @@ func (m *Model) renderForm() (string, []hitBox) {
 
 	body = append(body, "")
 	previewStart := len(body)
-	previewText := setup.Preview(m.modeName(), m.inputs[0].Value(), m.inputs[2].Value(), m.inputs[1].Value(), lang)
+	previewText := setup.PreviewWithHTTPS(mode, m.inputs[0].Value(), m.inputs[2].Value(), m.inputs[1].Value(), lang, isHTTPS && m.stagingIndex == 1)
 	body = append(body, strings.Split(renderCard(r, previewText, contentWidth, colorAccent, m.height == 0 || m.height >= 28), "\n")...)
 	if m.errText != "" {
 		errStart := len(body)
@@ -755,8 +886,12 @@ func (m *Model) renderForm() (string, []hitBox) {
 	if m.back {
 		backLabel = i18n.TLang(lang, "form.back", nil)
 	}
+	primaryLabel := i18n.TLang(lang, "form.save_start", nil)
+	if isHTTPS {
+		primaryLabel = i18n.TLang(lang, "form.next_wizard", nil)
+	}
 	footer, footerHits := renderButtons(r, []buttonSpec{
-		{label: i18n.TLang(lang, "form.save_start", nil), focused: m.focus == 5 && m.button == 0, primary: true},
+		{label: primaryLabel, focused: m.focus == 5 && m.button == 0, primary: true},
 		{label: i18n.TLang(lang, "form.save", nil), focused: m.focus == 5 && m.button == 1, primary: false},
 		{label: backLabel, focused: m.focus == 5 && m.button == 2, primary: false},
 	}, contentWidth)
@@ -784,7 +919,11 @@ func (m *Model) modeName() string {
 }
 
 func (m *Model) focuses() []int {
-	items := []int{0, 1, 2, 3}
+	items := []int{0, 1}
+	if m.modeName() != "https" {
+		items = append(items, 2)
+	}
+	items = append(items, 3)
 	if m.modeName() != "local" {
 		items = append(items, 4)
 	}
@@ -838,6 +977,7 @@ func (m *Model) setLanguageIndex(idx int) {
 }
 
 func (m *Model) setModeIndex(idx int) {
+	prev := m.modeName()
 	if idx < 0 {
 		idx = len(setup.Modes) - 1
 	}
@@ -845,21 +985,62 @@ func (m *Model) setModeIndex(idx int) {
 		idx = 0
 	}
 	m.mode = idx
-	if m.modeName() == "local" && m.focus == 4 {
+	cur := m.modeName()
+	if cur == "https" {
+		m.inputs[0].SetValue(strconv.Itoa(config.DefaultHTTPSPort))
+		m.inputs[0].CursorEnd()
+		if m.focus == 2 {
+			m.focus = 3
+		}
+	} else if prev == "https" && strings.TrimSpace(m.inputs[0].Value()) == strconv.Itoa(config.DefaultHTTPSPort) {
+		m.inputs[0].SetValue(strconv.Itoa(config.DefaultPort))
+		m.inputs[0].CursorEnd()
+	}
+	if cur == "local" && m.focus == 4 {
 		m.focus = 3
 	}
+	m.errText = ""
 	m.syncPlaceholders()
 	m.syncFocus()
 }
 
+func (m *Model) setStagingIndex(idx int) {
+	if idx < 0 {
+		idx = 1
+	}
+	if idx > 1 {
+		idx = 0
+	}
+	m.stagingIndex = idx
+	m.errText = ""
+}
+
 func (m *Model) fieldIndex() int {
-	switch m.focus {
-	case 2:
-		return 0
-	case 3:
-		return 1
-	case 4:
-		return 2
+	switch m.top() {
+	case scrHTTPSEnv:
+		if m.focus == 0 {
+			return 3
+		}
+		return -1
+	case scrHTTPSDomain:
+		if m.focus == 0 {
+			return 2
+		}
+		return -1
+	case scrForm:
+		switch m.focus {
+		case 2:
+			if m.modeName() == "https" {
+				return -1
+			}
+			return 0
+		case 3:
+			return 1
+		case 4:
+			return 2
+		default:
+			return -1
+		}
 	default:
 		return -1
 	}

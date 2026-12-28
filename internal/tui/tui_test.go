@@ -4,10 +4,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/luckfu/gemini-hands/internal/config"
+	"github.com/luckfu/gemini-hands/internal/httpsmode"
 	"github.com/luckfu/gemini-hands/internal/i18n"
 	"github.com/luckfu/gemini-hands/internal/setup"
 )
@@ -391,7 +393,7 @@ func TestBubbleTeaMouseAndChineseInput(t *testing.T) {
 
 	// Click workspace input and type CJK characters (multi-rune IME batch).
 	wsBox := findHit(zoneField, 1)
-	_, _ = m.Update(tea.MouseMsg{X: wsBox.x0 + 2, Y: wsBox.y0 + 1, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	_, _ = m.Update(tea.MouseMsg{X: wsBox.x0 + 2, Y: (wsBox.y0 + wsBox.y1) / 2, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
 	if m.focus != 3 {
 		t.Fatalf("expected click on workspace field to focus 3, got %d", m.focus)
 	}
@@ -491,6 +493,180 @@ func TestFormFieldWidthWithCJK(t *testing.T) {
 				t.Fatalf("CJK form width=%d line %d overflowed: got %d > %d: %q\n%s", width, i, got, width, plain(line), plain(view))
 			}
 		}
+	}
+}
+
+func TestHTTPSOnboardingWizardAndResponsiveLayout(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("GEMINI_HANDS_HOME", home)
+	t.Setenv("GEMINI_SPACE_HOME", "")
+	i18n.Set("zh")
+
+	envReady := httpsmode.EnvReport{
+		PrivateIPv4: []string{"10.0.4.12"},
+		BehindNAT:   true,
+		Port443:     httpsmode.PortCheck{Port: 443, Host: "0.0.0.0", State: httpsmode.PortAvailable},
+		Port80:      httpsmode.PortCheck{Port: 80, Host: "0.0.0.0", State: httpsmode.PortInUse, Detail: "occupied by nginx"},
+		StorageDir:  filepath.Join(home, "certmagic", "staging"),
+		StorageOK:   true,
+		Workspace:   home,
+		WorkspaceOK: true,
+		ClockOK:     true,
+		SystemTime:  time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC),
+	}
+	dnsState := httpsmode.DNSCheck{
+		Domain: "mcp.example.com",
+		Status: httpsmode.DNSStatusNotFound,
+		Detail: "no A or AAAA records found",
+	}
+
+	m := NewModel(nil, false)
+	m.SetHTTPSProbes(
+		func(domain string, staging bool, workspace string) httpsmode.EnvReport {
+			rep := envReady
+			rep.Workspace = workspace
+			return rep
+		},
+		func(domain, expectedIP string) httpsmode.DNSCheck {
+			d := dnsState
+			d.Domain = domain
+			d.ExpectedIP = expectedIP
+			return d
+		},
+	)
+
+	// Switch language to Chinese and select the 5th mode: native HTTPS.
+	m.setLanguageIndex(0)
+	m.setModeIndex(4) // https
+	m.inputs[1].SetValue(home)
+	m.inputs[2].SetValue("mcp.example.com")
+
+	formView := plain(m.View())
+	if strings.Contains(formView, "http://127.0.0.1:443") {
+		t.Fatalf("https form preview leaked plaintext 127.0.0.1:443 URL:\n%s", formView)
+	}
+	for _, want := range []string{"原生公网 HTTPS（自动证书）", "固定 443", "https://mcp.example.com/mcp", "下一步：HTTPS 向导"} {
+		if !strings.Contains(formView, want) {
+			t.Fatalf("https form missing %q:\n%s", want, formView)
+		}
+	}
+
+	// Trigger primary button -> enters Step 1/3 Environment Check.
+	m.focus = 5
+	m.button = 0
+	m.activateFormButton()
+	if m.top() != scrHTTPSEnv {
+		t.Fatalf("expected scrHTTPSEnv, got %d", m.top())
+	}
+	wiz1 := plain(m.View())
+	for _, want := range []string{"原生 HTTPS 向导 (1/3)", "10.0.4.12", "443 端口", "TLS-ALPN-01", "本机端口可监听不代表公网可达"} {
+		if !strings.Contains(wiz1, want) {
+			t.Fatalf("wizard step 1 missing %q:\n%s", want, wiz1)
+		}
+	}
+
+	// Enter public IP manually in Step 1 and advance to Step 2/3.
+	m.inputs[3].SetValue("203.0.113.10")
+	m.focus = 1
+	m.button = 0
+	m.activateHTTPSEnvButton()
+	if m.top() != scrHTTPSDomain {
+		t.Fatalf("expected scrHTTPSDomain, got %d", m.top())
+	}
+
+	// Toggle CA radio to Let's Encrypt Staging and verify DNSPod guide.
+	m.setStagingIndex(1)
+	wiz2 := plain(m.View())
+	for _, want := range []string{"原生 HTTPS 向导 (2/3)", "主机记录: mcp", "example.com", "203.0.113.10", "腾讯云 DNSPod", "Staging"} {
+		if !strings.Contains(wiz2, want) {
+			t.Fatalf("wizard step 2 missing %q:\n%s", want, wiz2)
+		}
+	}
+
+	// Verify responsive viewport fit across 120x40, 80x24, 48x16 on Step 2.
+	for _, sz := range [][2]int{{120, 40}, {80, 24}, {48, 16}} {
+		m.SetSize(sz[0], sz[1])
+		v := m.View()
+		lines := strings.Split(v, "\n")
+		if len(lines) > sz[1] {
+			t.Fatalf("wiz2 (%dx%d) height %d > %d", sz[0], sz[1], len(lines), sz[1])
+		}
+		for i, line := range lines {
+			if got := visibleWidth(line); got > sz[0] {
+				t.Fatalf("wiz2 (%dx%d) line %d width %d > %d", sz[0], sz[1], i, got, sz[0])
+			}
+		}
+	}
+	m.SetSize(96, 30)
+
+	// Advance to Step 3/3 DNS check while DNS is still NotFound.
+	m.focus = 2
+	m.button = 0
+	m.activateHTTPSDomainButton()
+	if m.top() != scrHTTPSDNS {
+		t.Fatalf("expected scrHTTPSDNS, got %d", m.top())
+	}
+
+	// Premature "Save & start" MUST be blocked when DNS is NotFound (anti-rate-limit protection).
+	m.button = 0
+	m.activateHTTPSDNSButton()
+	if m.Done() || m.errText == "" {
+		t.Fatalf("expected premature issuance to be blocked when DNS not_found, done=%v err=%q", m.Done(), m.errText)
+	}
+
+	// Now simulate DNS propagation and press "Re-check" (button 1), then "Save & start" (button 0).
+	dnsState = httpsmode.DNSCheck{
+		Domain: "mcp.example.com",
+		IPv4:   []string{"203.0.113.10"},
+		Status: httpsmode.DNSStatusOK,
+	}
+	m.button = 1
+	m.activateHTTPSDNSButton() // Re-check
+	if m.errText != "" || !strings.Contains(plain(m.View()), "203.0.113.10") {
+		t.Fatalf("expected re-check to clear error and show resolved IP:\n%s", plain(m.View()))
+	}
+
+	m.button = 0
+	m.activateHTTPSDNSButton() // Save & start
+	if !m.Done() || m.Result() == nil || !m.Result().Start {
+		t.Fatalf("expected Save & start to succeed after DNS ready: done=%v res=%#v", m.Done(), m.Result())
+	}
+	gotCfg := m.Result().Config
+	if gotCfg.Connect != "https" || gotCfg.ListenPort != 443 || gotCfg.PublicBaseURL != "https://mcp.example.com" || !gotCfg.HTTPSStaging {
+		t.Fatalf("unexpected saved HTTPS config: %+v", gotCfg)
+	}
+
+	// Also verify "Save only" on unpropagated DNS writes config cleanly with Start=false and creates no cert files.
+	home2 := t.TempDir()
+	t.Setenv("GEMINI_HANDS_HOME", home2)
+	m2 := NewModel(nil, false)
+	m2.SetHTTPSProbes(
+		func(domain string, staging bool, workspace string) httpsmode.EnvReport { return envReady },
+		func(domain, expectedIP string) httpsmode.DNSCheck {
+			return httpsmode.DNSCheck{Domain: domain, Status: httpsmode.DNSStatusNotFound}
+		},
+	)
+	m2.setModeIndex(4)
+	m2.inputs[1].SetValue(home2)
+	m2.inputs[2].SetValue("later.example.com")
+	m2.focus = 5
+	m2.button = 0
+	m2.activateFormButton() // -> step 1
+	m2.focus = 1
+	m2.button = 0
+	m2.activateHTTPSEnvButton() // -> step 2
+	m2.focus = 2
+	m2.button = 0
+	m2.activateHTTPSDomainButton() // -> step 3
+	m2.button = 2                  // Save only
+	m2.activateHTTPSDNSButton()
+	if m2.top() != scrDone {
+		t.Fatalf("expected Save only from step 3 to show Done screen, got %d", m2.top())
+	}
+	m2.button = 1 // Done (exit without starting)
+	m2.finish(false)
+	if !m2.Done() || m2.Result() == nil || m2.Result().Start {
+		t.Fatalf("expected Save only to finish with Start=false, got %#v", m2.Result())
 	}
 }
 

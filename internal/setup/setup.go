@@ -15,7 +15,7 @@ import (
 )
 
 // Modes is the connection order used by the setup screen.
-var Modes = []string{"local", "tailscale", "cloudflare", "public"}
+var Modes = []string{"local", "tailscale", "cloudflare", "public", "https"}
 
 // ModeLabels returns (mode, label) pairs in screen order.
 func ModeLabels(language string) [][2]string {
@@ -54,6 +54,8 @@ func ModeGuide(connect string, port int, language string) string {
 			missing = i18n.TLang(language, "guide.missing_cloudflared", nil)
 		}
 		return i18n.TLang(language, "guide.cloudflare", map[string]any{"missing": missing, "listen": listen})
+	case "https":
+		return i18n.TLang(language, "guide.https", nil)
 	default:
 		return i18n.TLang(language, "guide.public", map[string]any{"port": port})
 	}
@@ -92,13 +94,25 @@ var httpsURL = regexp.MustCompile(`https://[A-Za-z0-9._:-]+`)
 
 // FromForm validates the setup form fields and builds a Config.
 func FromForm(connect, portText, publicURL, workspace, language string, hold int) (config.Config, error) {
-	port, err := strconv.Atoi(strings.TrimSpace(portText))
+	return FromFormWithHTTPS(connect, portText, publicURL, workspace, language, hold, false, "")
+}
+
+// FromFormWithHTTPS validates the setup form fields including optional HTTPS staging/email parameters.
+func FromFormWithHTTPS(connect, portText, publicURL, workspace, language string, hold int, staging bool, acmeEmail string) (config.Config, error) {
+	trimmedPort := strings.TrimSpace(portText)
+	if connect == "https" && (trimmedPort == "" || trimmedPort == strconv.Itoa(config.DefaultPort)) {
+		trimmedPort = strconv.Itoa(config.DefaultHTTPSPort)
+	}
+	port, err := strconv.Atoi(trimmedPort)
 	if err != nil {
 		return config.Config{}, &config.Error{Msg: i18n.TLang(language, "err.port_int", nil)}
 	}
 	url := strings.TrimSpace(publicURL)
 	if connect == "public" && url == "" {
 		return config.Config{}, &config.Error{Msg: i18n.TLang(language, "missing_url.public", nil)}
+	}
+	if connect == "https" && url == "" {
+		return config.Config{}, &config.Error{Msg: i18n.TLang(language, "missing_url.https", nil)}
 	}
 	var public any
 	if connect != "local" && url != "" {
@@ -114,6 +128,12 @@ func FromForm(connect, portText, publicURL, workspace, language string, hold int
 		"connect": connect, "listenPort": port, "publicBaseUrl": public,
 		"holdMs": hold, "workspace": workspace, "language": language,
 	}
+	if staging {
+		raw["httpsStaging"] = true
+	}
+	if strings.TrimSpace(acmeEmail) != "" {
+		raw["acmeEmail"] = strings.TrimSpace(acmeEmail)
+	}
 	encoded, err := json.Marshal(raw)
 	if err != nil {
 		return config.Config{}, err
@@ -123,6 +143,33 @@ func FromForm(connect, portText, publicURL, workspace, language string, hold int
 
 // Preview is the live summary under the form.
 func Preview(connect, portText, publicURL, workspace, language string) string {
+	return PreviewWithHTTPS(connect, portText, publicURL, workspace, language, false)
+}
+
+// PreviewWithHTTPS renders the live summary under the form, honoring native HTTPS mode and Staging state.
+func PreviewWithHTTPS(connect, portText, publicURL, workspace, language string, staging bool) string {
+	work, err := config.ExpandWorkspace(workspace)
+	if err != nil {
+		return err.Error()
+	}
+	if connect == "https" {
+		lines := []string{
+			i18n.TLang(language, "preview.https_listen", map[string]any{"host": "0.0.0.0"}),
+			i18n.TLang(language, "preview.workspace", map[string]any{"work": work}),
+		}
+		if staging {
+			lines = append(lines, i18n.TLang(language, "preview.https_ca_staging", nil))
+		} else {
+			lines = append(lines, i18n.TLang(language, "preview.https_ca_prod", nil))
+		}
+		if _, normURL, dErr := config.NormalizeHTTPSDomain(publicURL); dErr == nil {
+			lines = append(lines, i18n.TLang(language, "preview.gemini_url", map[string]any{"url": normURL}))
+		} else {
+			lines = append(lines, i18n.TLang(language, "preview.need_https", nil))
+		}
+		return strings.Join(lines, "\n")
+	}
+
 	port, err := strconv.Atoi(strings.TrimSpace(portText))
 	if err != nil {
 		return i18n.TLang(language, "preview.port_int", nil)
@@ -130,10 +177,6 @@ func Preview(connect, portText, publicURL, workspace, language string) string {
 	host := "127.0.0.1"
 	if connect == "public" {
 		host = "0.0.0.0"
-	}
-	work, err := config.ExpandWorkspace(workspace)
-	if err != nil {
-		return err.Error()
 	}
 	lines := []string{
 		i18n.TLang(language, "preview.listen", map[string]any{"host": host, "port": port}),
@@ -162,7 +205,7 @@ func Preview(connect, portText, publicURL, workspace, language string) string {
 
 // ClientLines is the summary printed after saving.
 func ClientLines(cfg config.Config) []string {
-	return strings.Split(Preview(cfg.Connect, strconv.Itoa(cfg.ListenPort), cfg.PublicBaseURL, cfg.Workspace, cfg.Language), "\n")
+	return strings.Split(PreviewWithHTTPS(cfg.Connect, strconv.Itoa(cfg.ListenPort), cfg.PublicBaseURL, cfg.Workspace, cfg.Language, cfg.HTTPSStaging), "\n")
 }
 
 func publicHost(value string) string {

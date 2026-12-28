@@ -48,8 +48,11 @@ gemini-hands init            用参数写一整份配置（需要 --connect）
 
 | 参数 | 含义 |
 |---|---|
-| `--port` | HTTP 监听端口（默认 7676） |
-| `--listen-host` | HTTP 监听地址 |
+| `--port` | HTTP 监听端口（默认 7676；`https` 模式固定为 443） |
+| `--listen-host` | HTTP/HTTPS 监听地址 |
+| `--domain` | `https` 模式的公网域名（如 `mcp.example.com`） |
+| `--staging` | `https` 模式下使用 Let's Encrypt Staging 测试 CA |
+| `--acme-email` | `https` 模式下可选的 ACME 证书联系邮箱 |
 | `--stdio` | 同 `gemini-hands stdio` |
 | `--setup` | 先打开设置界面再启动 |
 | `--cf-token` | Cloudflare 命名隧道 Token（`CLOUDFLARE_TUNNEL_TOKEN`） |
@@ -57,7 +60,7 @@ gemini-hands init            用参数写一整份配置（需要 --connect）
 | `--proxy` | `cloudflared` 出站代理 |
 | `--bearer-token` | 除 OAuth 外在 `/mcp` 上接受的静态 Bearer Token |
 
-`init` 接受 `--connect`、`--public-url`、`--port`、`--listen-host`、`--workspace`、`--language`、`--cf-token`、`--cf-token-stdin`、`--cf-protocol`、`--cf-proxy`、`--bearer-token`。
+`init` 接受 `--connect`、`--domain`、`--public-url`、`--staging`、`--acme-email`、`--port`、`--listen-host`、`--workspace`、`--language`、`--cf-token`、`--cf-token-stdin`、`--cf-protocol`、`--cf-proxy`、`--bearer-token`。
 
 `gemini-hands stdio --help` 和 `gemini-hands serve --help` 会列出这些参数。
 
@@ -74,7 +77,7 @@ gemini-hands config set workspace=~/项目 connect=local
 gemini-hands config set language=zh
 ```
 
-`config set` 可写：`connect`、`port`、`workspace`、`public-url`、`listen-host`、`hold-ms`、`language`、`cf-token`、`cf-protocol`、`cf-proxy`、`bearer-token`。切换接法会清掉旧公网地址，让 Tailscale / Cloudflare 重新开通。
+`config set` 可写：`connect`、`domain`、`staging`、`acme-email`、`port`、`workspace`、`public-url`、`listen-host`、`hold-ms`、`language`、`cf-token`、`cf-protocol`、`cf-proxy`、`bearer-token`。切换接法会清掉旧公网地址，让 Tailscale / Cloudflare 重新开通。
 
 正在跑的服务不会自己吃到新配置：
 
@@ -88,6 +91,7 @@ gemini-hands serve
 ```bash
 gemini-hands init --connect cloudflare --port 7676 --workspace ~
 gemini-hands init --connect public --public-url https://space.example.com --port 7676
+gemini-hands init --connect https --domain mcp.example.com --workspace ~/project
 ```
 
 ## 配置文件
@@ -96,11 +100,13 @@ gemini-hands init --connect public --public-url https://space.example.com --port
 
 | 文件 | 内容 |
 |---|---|
-| `config.json` | 接法、端口、工作目录、公网地址、语言 |
+| `config.json` | 接法、端口、工作目录、公网地址、HTTPS Staging/邮箱、语言 |
 | `auth.json` | 主人密码 `ownerToken` |
 | `oauth.json` | 持久化的 OAuth 客户端和令牌（重启不掉线，`0600` 权限） |
+| `certmagic/` | `https` 模式的证书、私钥与 ACME 账户数据（按 `production/` 与 `staging/` 隔离） |
+| `https-status.json` | `https` 模式最近一次证书签发/续签状态与错误信息（`0600` 权限） |
 | `cloudflare.json` | 可选的 Cloudflare 命名隧道 Token、协议、代理与 Bearer Token（`0600` 权限） |
-| `http.json` | 正在跑的 HTTP 进程（启动时写，退出时删） |
+| `http.json` | 正在跑的 HTTP/HTTPS 进程（启动时写，退出时删） |
 | `cloudflared.log` | Cloudflare 隧道日志 |
 | `tailscale.log` | Funnel 日志 |
 | `audit.jsonl` | 工具调用的 JSONL 审计，权限 `0600`。满 5 MiB 轮转到 `audit.jsonl.1`。默认开启 |
@@ -109,10 +115,12 @@ gemini-hands init --connect public --public-url https://space.example.com --port
 
 | 字段 | 含义 | 默认 |
 |---|---|---|
-| `connect` | `local` / `tailscale` / `cloudflare` / `public` | 必填 |
-| `listenPort` | 本机端口 | `7676` |
-| `listenHost` | 一般不用填。`public` 默认 `0.0.0.0`，其余 `127.0.0.1` | `null` |
-| `publicBaseUrl` | https 根地址，不要带 `/mcp`。Tailscale / Cloudflare 可留空 | `null` |
+| `connect` | `local` / `tailscale` / `cloudflare` / `public` / `https` | 必填 |
+| `listenPort` | 监听端口（`https` 模式固定 `443`） | `7676` |
+| `listenHost` | 一般不用填。`public` 和 `https` 默认 `0.0.0.0`，其余 `127.0.0.1` | `null` |
+| `publicBaseUrl` | https 根地址，不要带 `/mcp`。`https` / `public` 必填；Tailscale / Cloudflare 可留空 | `null` |
+| `httpsStaging` | `https` 模式下是否使用 Let's Encrypt Staging CA | `false` |
+| `acmeEmail` | `https` 模式下可选的 ACME 证书提醒邮箱 | `null` |
 | `workspace` | `run_command` 的起始目录 | 家目录 |
 | `holdMs` | 返回 task id 前最多等多少毫秒 | `45000`（500–55000） |
 | `language` | 界面语言 `zh` 或 `en` | `en` |

@@ -10,18 +10,19 @@ Gemini Hands 始终在本机监听。网页版 Gemini 经 HTTPS 进来。本机�
 
 <p align="center"><img src="./modes.svg" alt="local、tailscale、cloudflare、public 四种接法"></p>
 
-默认端口 `7676`。`public` 听 `0.0.0.0`；其余接法默认听 `127.0.0.1`，除非设置了 `listenHost`。
+默认端口 `7676`（`https` 模式固定使用 `443`）。`public` 和 `https` 默认听 `0.0.0.0`；其余接法默认听 `127.0.0.1`，除非设置了 `listenHost`。
 
-不必自己买域名。Tailscale Funnel 和 Cloudflare 临时隧道都能给 Gemini 一个 HTTPS 主机名。
+不必自己买域名。Tailscale Funnel 和 Cloudflare 临时隧道都能给 Gemini 一个 HTTPS 主机名；如果你有带公网 IP 的云服务器和自己的域名，`https` 模式可由单个二进制内置 CertMagic 自动签发与续签证书。
 
-## 四种接法
+## 五种接法
 
-| 接法 | `connect` | 网页版 Gemini | 谁开隧道 |
+| 接法 | `connect` | 网页版 Gemini | 谁提供 HTTPS |
 |---|---|---|---|
 | 只给本机 | `local` | 连不过来 | 无。填 `http://127.0.0.1:7676/mcp` 或用 stdio |
 | Tailscale Funnel | `tailscale` | `https://机器名.ts.net/mcp` | 启动时 `tailscale funnel --bg --yes <端口>` |
 | Cloudflare 隧道 | `cloudflare` | `https://xxxx.trycloudflare.com/mcp` 或自定义域名 | 启动时 `cloudflared`（临时或命名隧道） |
 | 已有公网 HTTPS | `public` | 你填的 `https://域名/mcp` | 你的反代把 443 转过来 |
+| 原生公网 HTTPS | `https` | 你的 `https://域名/mcp` | 本程序直接监听 443，内置 CertMagic 自动申请与续签证书 |
 
 ### local
 
@@ -87,6 +88,97 @@ Named Tunnel 把 HTTPS 转到 `http://127.0.0.1:7676` 时，`Host` 仍是公网�
 ```bash
 gemini-hands init --connect public --public-url https://space.example.com --port 7676
 gemini-hands serve
+```
+
+### https（原生公网 HTTPS + CertMagic 自动证书）
+
+适合拥有公网 IP 与自购域名的 Linux 云服务器：单个二进制直接监听 `0.0.0.0:443`，无需安装 Nginx、Caddy、Cloudflare Tunnel 或 Tailscale，也无需任何 DNS 服务商 API 密钥。
+
+- **端口与验证机制**：**443 端口必需**（默认通过 `TLS-ALPN-01` 完成 Let's Encrypt 域名验证并提供 HTTPS 服务；若 443 被占用或无权限会立即报错退出，禁止自动换端口或降级 HTTP）；**80 端口可选**（可用时仅响应 ACME `HTTP-01` 验证，不暴露任何 MCP 或 `/web` 业务路由；80 被占用时自动回退到纯 443 验证）。
+- **配置与申请分离**：`init`、`setup` 中的「只保存」以及只读命令 `doctor` / `status` **绝不会**向 CA 发起证书申请；仅在执行 `serve` 或向导「保存并启动」时按需签发。
+- **证书持久化与 Staging 隔离**：证书默认持久化在 `~/.gemini-hands/certmagic/production/`（开启 `--staging` 时隔离在 `~/.gemini-hands/certmagic/staging/`），最近一次签发/续签状态记录于 `~/.gemini-hands/https-status.json`（`0600`）。重启、升级二进制或修改工作目录均直接复用本地有效证书，到期前由 CertMagic 自动后台续签。
+
+#### 1. DNS 解析与防火墙准备（以腾讯云 DNSPod 为例）
+
+1. 在腾讯云 DNSPod 控制台打开主域名（如 `example.com`），添加一条记录：主机记录填子域名（如 `mcp`），记录类型选 `A`（IPv6 选 `AAAA`），记录值填云服务器公网 IP，TTL 建议 `600`。
+2. 保持纯 DNS 解析，**不要开启 CDN 或代理终止 TLS**，确保公网入站 TCP `443`（可选加开 TCP `80`）在云安全组与系统防火墙（`ufw` / `firewalld`）中直接放行到本机。
+
+#### 2. 交互式向导或命令行初始化
+
+```bash
+# 方式 A：交互式三步向导（环境检测 -> 域名与 DNSPod 指引 -> DNS 检测）
+./gemini-hands setup
+
+# 方式 B：命令行非交互初始化（建议首次联调先加 --staging 验证链路，避免触发正式环境限流）
+./gemini-hands init --connect https --domain mcp.example.com --workspace /srv/workspace --staging
+./gemini-hands doctor
+
+# 验证无误后切回正式环境并启动
+./gemini-hands config set staging=false
+./gemini-hands serve
+```
+
+#### 3. Linux 生产环境部署（非 root 用户 + `setcap` + `systemd`）
+
+切勿使用 `root` 运行 MCP 服务（避免 `run_command` 获得宿主机 root 权限）。推荐创建专用普通用户并通过 `setcap` 授予低端口绑定能力：
+
+```bash
+# 1. 创建专用用户与工作目录
+sudo useradd --system --create-home --home-dir /var/lib/gemini-hands --shell /bin/bash gemini-hands
+sudo mkdir -p /srv/workspace
+sudo chown -R gemini-hands:gemini-hands /srv/workspace /var/lib/gemini-hands
+
+# 2. 安装二进制并限制仅属主/属组可执行（0750），再授予绑定 443/80 端口能力
+sudo install -o root -g gemini-hands -m 0750 ./gemini-hands-linux-amd64 /usr/local/bin/gemini-hands
+sudo setcap 'cap_net_bind_service=+ep' /usr/local/bin/gemini-hands
+# 注意：每次覆盖更新 /usr/local/bin/gemini-hands 二进制后，都需要重新执行一次 sudo setcap！
+
+# 3. 以专用用户初始化配置（只写配置，不申请证书）
+sudo -u gemini-hands GEMINI_HANDS_HOME=/var/lib/gemini-hands/.gemini-hands \
+  /usr/local/bin/gemini-hands init --connect https --domain mcp.example.com --workspace /srv/workspace
+```
+
+创建 `/etc/systemd/system/gemini-hands.service`：
+
+```ini
+[Unit]
+Description=Gemini Hands MCP Server (Native HTTPS)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=gemini-hands
+Group=gemini-hands
+WorkingDirectory=/srv/workspace
+Environment=HOME=/var/lib/gemini-hands
+Environment=GEMINI_HANDS_HOME=/var/lib/gemini-hands/.gemini-hands
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ExecStart=/usr/local/bin/gemini-hands serve
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+```
+
+启动、自检、迁移与回退：
+
+```bash
+# 启动并设为开机自启
+sudo systemctl daemon-reload
+sudo systemctl enable --now gemini-hands
+
+# 查看实时日志、证书状态与连接地址
+sudo journalctl -u gemini-hands -f
+sudo -u gemini-hands GEMINI_HANDS_HOME=/var/lib/gemini-hands/.gemini-hands /usr/local/bin/gemini-hands status
+sudo -u gemini-hands GEMINI_HANDS_HOME=/var/lib/gemini-hands/.gemini-hands /usr/local/bin/gemini-hands url
+
+# 迁移服务器：打包保留权限复制 ~/.gemini-hands（含 auth.json、oauth.json 与 certmagic/）到新机器，修改 DNS 后启动即可无缝复用证书
+# 回退到其他模式：随时可切回 cloudflare / public / tailscale / local，原有配置与功能完全兼容
+sudo -u gemini-hands GEMINI_HANDS_HOME=/var/lib/gemini-hands/.gemini-hands /usr/local/bin/gemini-hands config set connect=cloudflare
 ```
 
 ## 接到网页版 Gemini

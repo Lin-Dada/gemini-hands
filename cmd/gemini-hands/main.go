@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/luckfu/gemini-hands/internal/codemode"
 	"github.com/luckfu/gemini-hands/internal/config"
 	"github.com/luckfu/gemini-hands/internal/doctor"
+	"github.com/luckfu/gemini-hands/internal/httpsmode"
 	"github.com/luckfu/gemini-hands/internal/i18n"
 	"github.com/luckfu/gemini-hands/internal/instance"
 	"github.com/luckfu/gemini-hands/internal/runtime"
@@ -41,7 +43,7 @@ func main() {
 			usage(os.Stderr)
 			os.Exit(2)
 		}
-		os.Exit(runTUI(false, false, resolveAuditLog("", false)))
+		os.Exit(runTUI(false, resolveAuditLog("", false)))
 	}
 	switch os.Args[1] {
 	case "stdio":
@@ -49,7 +51,7 @@ func main() {
 	case "serve":
 		os.Exit(runServe(os.Args[2:]))
 	case "setup":
-		os.Exit(runTUI(true, false, resolveAuditLog("", false)))
+		os.Exit(runTUI(true, resolveAuditLog("", false)))
 	case "init":
 		os.Exit(runInit(os.Args[2:]))
 	case "doctor", "status":
@@ -94,6 +96,7 @@ func runHelp(args []string, out io.Writer) int {
 			fmt.Fprintln(out, "  gemini-hands config show")
 			fmt.Fprintln(out, "  gemini-hands config path")
 			fmt.Fprintln(out, "  gemini-hands config set workspace=~/project language=zh")
+			fmt.Fprintln(out, "  gemini-hands config set connect=https domain=mcp.example.com staging=true")
 			fmt.Fprintln(out, "  gemini-hands config set cf-token=<CF_TUNNEL_TOKEN> cf-protocol=http2 bearer-token=auto")
 			return 0
 		}
@@ -115,7 +118,7 @@ func fileIsTerminal(f *os.File) bool {
 	return f != nil && term.IsTerminal(int(f.Fd()))
 }
 
-func runTUI(edit, startIfSaved bool, auditPath string) int {
+func runTUI(edit bool, auditPath string) int {
 	var existing *config.Config
 	if cfg, err := config.Load(); err == nil {
 		existing = &cfg
@@ -133,7 +136,8 @@ func runTUI(edit, startIfSaved bool, auditPath string) int {
 	fmt.Println(i18n.T("cli.written", map[string]any{"path": result.Path}))
 	fmt.Println(strings.Join(setup.ClientLines(result.Config), "\n"))
 	fmt.Println(i18n.T("cli.password_label", map[string]any{"token": result.Token}))
-	if result.Start || startIfSaved {
+	// Strictly honor the user's explicit TUI button choice: Save-only never starts the server or requests certificates.
+	if result.Start {
 		return serveConfig(result.Config, auditPath, false, false, false, resolveSandboxRO(nil), serveTunnelOpts{})
 	}
 	return 0
@@ -146,9 +150,12 @@ func runInit(args []string) int {
 func runInitWithOutput(args []string, out io.Writer) int {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	fs.SetOutput(out)
-	connect := fs.String("connect", "", "Connection mode: local, tailscale, cloudflare, or public")
-	public := fs.String("public-url", "", "Public https origin (required for public mode)")
-	port := fs.Int("port", config.DefaultPort, "HTTP listen port")
+	connect := fs.String("connect", "", "Connection mode: local, tailscale, cloudflare, public, or https")
+	domain := fs.String("domain", "", "Domain name for https mode (e.g. mcp.example.com)")
+	public := fs.String("public-url", "", "Public https origin (required for public mode; alias for --domain in https mode)")
+	staging := fs.Bool("staging", false, "Use Let's Encrypt Staging CA in https mode (recommended for testing)")
+	acmeEmail := fs.String("acme-email", "", "Optional ACME contact email for certificate notices in https mode")
+	port := fs.Int("port", config.DefaultPort, "HTTP listen port (fixed at 443 in https mode)")
 	host := fs.String("listen-host", "", "HTTP listen address")
 	workspace := fs.String("workspace", "~", "Workspace directory bound to this server")
 	language := fs.String("language", "", "UI/CLI language: en or zh")
@@ -164,21 +171,35 @@ func runInitWithOutput(args []string, out io.Writer) int {
 		return 2
 	}
 	if *connect == "" {
-		fmt.Fprintln(os.Stderr, "init requires --connect")
+		fmt.Fprintln(out, "init requires --connect")
 		return 2
 	}
+	connMode := strings.TrimSpace(*connect)
+	portText := fmt.Sprint(*port)
+	if connMode == "https" {
+		if flagWasSet(args, "--port") && *port != config.DefaultHTTPSPort {
+			fmt.Fprintln(out, "https mode requires port 443 (custom HTTPS ports are not supported)")
+			return 1
+		}
+		portText = strconv.Itoa(config.DefaultHTTPSPort)
+	}
+	publicOrDomain := strings.TrimSpace(*public)
+	if strings.TrimSpace(*domain) != "" {
+		publicOrDomain = strings.TrimSpace(*domain)
+	}
+
 	rawCFToken := strings.TrimSpace(*cfToken)
 	if rawCFToken == "" && *cfTokenStdin {
 		data, readErr := io.ReadAll(os.Stdin)
 		if readErr != nil {
-			fmt.Fprintf(os.Stderr, "failed to read --cf-token-stdin: %v\n", readErr)
+			fmt.Fprintf(out, "failed to read --cf-token-stdin: %v\n", readErr)
 			return 1
 		}
 		rawCFToken = strings.TrimSpace(string(data))
 	}
-	cfg, err := setup.FromForm(*connect, fmt.Sprint(*port), *public, *workspace, *language, config.DefaultHold)
+	cfg, err := setup.FromFormWithHTTPS(connMode, portText, publicOrDomain, *workspace, *language, config.DefaultHold, *staging, *acmeEmail)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(out, err)
 		return 1
 	}
 	if *host != "" {
@@ -204,7 +225,7 @@ func runInitWithOutput(args []string, out io.Writer) int {
 			if strings.EqualFold(bTok, "auto") {
 				gen, genErr := tunnel.GenerateBearerToken()
 				if genErr != nil {
-					fmt.Fprintln(os.Stderr, genErr)
+					fmt.Fprintln(out, genErr)
 					return 1
 				}
 				existing.BearerToken = gen
@@ -217,7 +238,7 @@ func runInitWithOutput(args []string, out io.Writer) int {
 	}
 	if cfSettings != nil {
 		if _, err := tunnel.SaveCloudflareSettings(*cfSettings); err != nil {
-			fmt.Fprintln(os.Stderr, err)
+			fmt.Fprintln(out, err)
 			return 1
 		}
 		loaded, _ := tunnel.LoadCloudflareSettings()
@@ -225,13 +246,13 @@ func runInitWithOutput(args []string, out io.Writer) int {
 	}
 	path, err := config.Write(cfg)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(out, err)
 		return 1
 	}
 	i18n.ApplyConfig(cfg.Language)
 	token, created, err := auth.EnsureOwnerToken()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(out, err)
 		return 1
 	}
 	fmt.Println(i18n.T("cli.written", map[string]any{"path": path}))
@@ -276,7 +297,7 @@ func runURL() int {
 	i18n.ApplyConfig(cfg.Language)
 	endpoint := config.ResolveEndpoint(cfg)
 	urls := endpoint.MCPURLs
-	if live := instance.Find(&cfg); live != nil && len(live.MCPURLs) > 0 {
+	if live := instance.Inspect(&cfg); live != nil && len(live.MCPURLs) > 0 {
 		urls = live.MCPURLs
 	}
 	var public []string
@@ -339,7 +360,7 @@ func runConfig(args []string) int {
 			fmt.Printf("Cloudflare settings (%s):\n", tunnel.CloudflareSettingsPath())
 			printCloudflareSettingsSummary(cf, "")
 		}
-		if live := instance.Find(&cfg); live != nil {
+		if live := instance.Inspect(&cfg); live != nil {
 			fmt.Println()
 			fmt.Println(instance.Format(*live))
 		}
@@ -356,7 +377,10 @@ func runConfigSet(args []string) int {
 	fs := flag.NewFlagSet("set", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	connect := fs.String("connect", "", "")
+	domain := fs.String("domain", "", "")
 	public := fs.String("public-url", "", "")
+	staging := fs.Bool("staging", false, "")
+	acmeEmail := fs.String("acme-email", "", "")
 	port := fs.Int("port", 0, "")
 	host := fs.String("listen-host", "", "")
 	workspace := fs.String("workspace", "", "")
@@ -391,11 +415,28 @@ func runConfigSet(args []string) int {
 	if *connect != "" {
 		updates["connect"] = *connect
 	}
+	if flagWasSet(args, "--domain") {
+		if *domain == "" {
+			updates["domain"] = nil
+		} else {
+			updates["domain"] = *domain
+		}
+	}
 	if fs.Lookup("public-url") != nil && publicSet(args) {
 		if *public == "" {
 			updates["publicBaseUrl"] = nil
 		} else {
 			updates["publicBaseUrl"] = *public
+		}
+	}
+	if flagWasSet(args, "--staging") {
+		updates["httpsStaging"] = *staging
+	}
+	if flagWasSet(args, "--acme-email") {
+		if strings.TrimSpace(*acmeEmail) == "" {
+			updates["acmeEmail"] = nil
+		} else {
+			updates["acmeEmail"] = strings.TrimSpace(*acmeEmail)
 		}
 	}
 	if *port != 0 {
@@ -644,6 +685,9 @@ type serveFlags struct {
 	hold        *int
 	port        *int
 	host        *string
+	domain      *string
+	staging     *bool
+	acmeEmail   *string
 	stdio       *bool
 	setupUI     *bool
 	auditLog    *string
@@ -671,8 +715,11 @@ func newServeFlagSet(out io.Writer) (*flag.FlagSet, *serveFlags) {
 	fl := &serveFlags{
 		workspace:   fs.String("workspace", "", "Workspace directory bound to this server (default from config.json or ~)"),
 		hold:        fs.Int("hold-ms", 0, "Wait milliseconds before returning a background task id (default 45000)"),
-		port:        fs.Int("port", 0, "HTTP listen port (default 7676)"),
+		port:        fs.Int("port", 0, "HTTP listen port (default 7676; fixed at 443 in https mode)"),
 		host:        fs.String("listen-host", "", "HTTP listen host address (default from config.json)"),
+		domain:      fs.String("domain", "", "Override domain name for https mode (e.g. mcp.example.com)"),
+		staging:     fs.Bool("staging", false, "Use Let's Encrypt Staging CA in https mode"),
+		acmeEmail:   fs.String("acme-email", "", "Optional ACME contact email in https mode"),
 		stdio:       fs.Bool("stdio", false, "Run MCP over stdin/stdout instead of HTTP (same as 'gemini-hands stdio')"),
 		setupUI:     fs.Bool("setup", false, "Open interactive setup TUI before starting"),
 		auditLog:    fs.String("audit-log", "", "JSONL audit log path, or off/none to disable (default ~/.gemini-hands/audit.jsonl)"),
@@ -689,12 +736,13 @@ func newServeFlagSet(out io.Writer) (*flag.FlagSet, *serveFlags) {
 	fs.Usage = func() {
 		fmt.Fprintln(out, "Usage: gemini-hands serve [flags]")
 		fmt.Fprintln(out, "")
-		fmt.Fprintln(out, "Start the MCP HTTP server from ~/.gemini-hands/config.json (or pass --stdio).")
+		fmt.Fprintln(out, "Start the MCP HTTP/HTTPS server from ~/.gemini-hands/config.json (or pass --stdio).")
 		fmt.Fprintln(out, "")
 		fmt.Fprintln(out, "Flags:")
 		fs.PrintDefaults()
 		fmt.Fprintln(out, "")
 		fmt.Fprintln(out, "Examples:")
+		fmt.Fprintln(out, "  gemini-hands serve")
 		fmt.Fprintln(out, "  gemini-hands serve --workspace /abs/path/to/project --port 7676")
 		fmt.Fprintln(out, "  gemini-hands serve --stdio --workspace /abs/path/to/project")
 	}
@@ -735,7 +783,7 @@ func runServe(args []string) int {
 		return serveStdio(cfg, auditPath, *fl.noSandbox, *fl.yolo, *fl.hideSecrets, sandboxRO)
 	}
 	if *fl.setupUI {
-		return runTUI(true, true, auditPath)
+		return runTUI(true, auditPath)
 	}
 	cfg, err := config.Load()
 	if errors.Is(err, config.ErrNotFound) {
@@ -743,7 +791,7 @@ func runServe(args []string) int {
 			fmt.Fprintln(os.Stderr, i18n.T("err.no_config", map[string]any{"path": config.Path()}))
 			return 1
 		}
-		return runTUI(false, true, auditPath)
+		return runTUI(false, auditPath)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -761,10 +809,36 @@ func runServe(args []string) int {
 		cfg.HoldMs = *fl.hold
 	}
 	if *fl.port != 0 {
+		if cfg.Connect == "https" && *fl.port != config.DefaultHTTPSPort {
+			fmt.Fprintln(os.Stderr, "https mode requires port 443 (automatic or custom HTTPS ports are not allowed)")
+			return 1
+		}
 		cfg.ListenPort = *fl.port
 	}
 	if *fl.host != "" {
 		cfg.ListenHost = *fl.host
+	}
+	if strings.TrimSpace(*fl.domain) != "" {
+		if cfg.Connect == "https" {
+			_, pubURL, dErr := config.NormalizeHTTPSDomain(*fl.domain)
+			if dErr != nil {
+				fmt.Fprintln(os.Stderr, dErr)
+				return 1
+			}
+			cfg.PublicBaseURL = pubURL
+		} else {
+			cfg.PublicBaseURL = strings.TrimSpace(*fl.domain)
+		}
+	}
+	if flagWasSet(args, "--staging") {
+		cfg.HTTPSStaging = *fl.staging
+	}
+	if strings.TrimSpace(*fl.acmeEmail) != "" {
+		if err := config.ValidateACMEEmail(strings.TrimSpace(*fl.acmeEmail)); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		cfg.ACMEEmail = strings.TrimSpace(*fl.acmeEmail)
 	}
 	return serveConfig(cfg, auditPath, *fl.noSandbox, *fl.yolo, *fl.hideSecrets, sandboxRO, serveTunnelOpts{
 		CFToken:     *fl.cfToken,
@@ -781,44 +855,58 @@ func serveConfig(cfg config.Config, auditPath string, disableSandbox, yolo, hide
 		printPassword()
 		return 0
 	}
-	var effectiveCF tunnel.CloudflareSettings
-	if cfg.Connect == "cloudflare" {
-		var cfErr error
-		effectiveCF, cfErr = tunnel.ResolveCloudflareEffective(tunnel.PrepareOptions{
+
+	var (
+		effectiveCF tunnel.CloudflareSettings
+		handle      *tunnel.Handle
+	)
+	if cfg.Connect == "https" {
+		if cfg.HTTPSDomain() == "" {
+			fmt.Fprintln(os.Stderr, "https mode requires a configured domain (run `gemini-hands setup` or `gemini-hands init --connect https --domain <domain>`)")
+			return 1
+		}
+		cfg.ListenPort = config.DefaultHTTPSPort
+		fmt.Println(i18n.T("cli.opening_https", nil))
+	} else {
+		if cfg.Connect == "cloudflare" {
+			var cfErr error
+			effectiveCF, cfErr = tunnel.ResolveCloudflareEffective(tunnel.PrepareOptions{
+				CFToken:  tunnelOpts.CFToken,
+				Protocol: tunnelOpts.Protocol,
+				ProxyURL: tunnelOpts.ProxyURL,
+			})
+			if cfErr != nil {
+				fmt.Fprintln(os.Stderr, cfErr)
+				return 1
+			}
+			if effectiveCF.Token != "" {
+				fmt.Println(i18n.T("cli.opening_named_tunnel", nil))
+			} else if tunnel.NeedsAutoTunnel(cfg) {
+				fmt.Println(i18n.T("cli.opening_tunnel", nil))
+			}
+		} else if tunnel.NeedsFunnel(cfg) {
+			fmt.Println(i18n.T("cli.opening_funnel", nil))
+		}
+		var err error
+		cfg, handle, err = tunnel.PrepareWithOptions(cfg, tunnel.PrepareOptions{
 			CFToken:  tunnelOpts.CFToken,
 			Protocol: tunnelOpts.Protocol,
 			ProxyURL: tunnelOpts.ProxyURL,
 		})
-		if cfErr != nil {
-			fmt.Fprintln(os.Stderr, cfErr)
+		if err != nil {
+			if already, ok := err.(*instance.AlreadyRunning); ok {
+				fmt.Println(already.Error())
+				printPassword()
+				return 0
+			}
+			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
-		if effectiveCF.Token != "" {
-			fmt.Println(i18n.T("cli.opening_named_tunnel", nil))
-		} else if tunnel.NeedsAutoTunnel(cfg) {
-			fmt.Println(i18n.T("cli.opening_tunnel", nil))
+		if handle != nil && handle.Warning != "" {
+			fmt.Fprintf(os.Stderr, "Warning: %s\n", handle.Warning)
 		}
-	} else if tunnel.NeedsFunnel(cfg) {
-		fmt.Println(i18n.T("cli.opening_funnel", nil))
 	}
-	next, handle, err := tunnel.PrepareWithOptions(cfg, tunnel.PrepareOptions{
-		CFToken:  tunnelOpts.CFToken,
-		Protocol: tunnelOpts.Protocol,
-		ProxyURL: tunnelOpts.ProxyURL,
-	})
-	if err != nil {
-		if already, ok := err.(*instance.AlreadyRunning); ok {
-			fmt.Println(already.Error())
-			printPassword()
-			return 0
-		}
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	cfg = next
-	if handle != nil && handle.Warning != "" {
-		fmt.Fprintf(os.Stderr, "Warning: %s\n", handle.Warning)
-	}
+
 	if err := instance.Record(cfg); err != nil {
 		if handle != nil {
 			handle.Close()
@@ -852,7 +940,8 @@ func serveConfig(cfg config.Config, auditPath string, disableSandbox, yolo, hide
 	if bearerToken == "" {
 		bearerToken = strings.TrimSpace(os.Getenv("GEMINI_HANDS_BEARER_TOKEN"))
 	}
-	if bearerToken == "" && cfg.Connect != "local" {
+	// Only inherit cloudflare.json static Bearer token when actually running in cloudflare mode.
+	if bearerToken == "" && cfg.Connect == "cloudflare" {
 		bearerToken = effectiveCF.BearerToken
 		if bearerToken == "" {
 			if loadedCF, cfErr := tunnel.LoadCloudflareSettings(); cfErr == nil {
@@ -861,7 +950,7 @@ func serveConfig(cfg config.Config, auditPath string, disableSandbox, yolo, hide
 		}
 	}
 	if cfg.PublicBaseURL != "" {
-		printPublicEndpointBanner(os.Stdout, cfg.Connect, cfg.PublicBaseURL, endpoint.ListenHost, endpoint.ListenPort, effectiveCF)
+		printEndpointBanner(os.Stdout, cfg, endpoint.ListenHost, endpoint.ListenPort, effectiveCF)
 	}
 	fmt.Println(i18n.T("cli.listening", map[string]any{"host": endpoint.ListenHost, "port": endpoint.ListenPort}))
 	fmt.Println(strings.Join(setup.ClientLines(cfg), "\n"))
@@ -879,6 +968,23 @@ func serveConfig(cfg config.Config, auditPath string, disableSandbox, yolo, hide
 	})
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	if cfg.Connect == "https" {
+		if err := httpsmode.ListenAndServe(ctx, rt, handler, httpsmode.ServeOptions{
+			Domain:     cfg.HTTPSDomain(),
+			ListenHost: endpoint.ListenHost,
+			HTTPSPort:  endpoint.ListenPort,
+			HTTPPort:   config.DefaultHTTPChallengePort,
+			Staging:    cfg.HTTPSStaging,
+			ACMEEmail:  cfg.ACMEEmail,
+			StatusOut:  os.Stdout,
+		}); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return 0
+	}
+
 	if handle != nil {
 		defer handle.Close()
 	}
@@ -919,7 +1025,17 @@ func formatHTTPStartupWithBearer(workspace, sandboxMode, auditPath, mcpURL, bear
 }
 
 func printPublicEndpointBanner(w io.Writer, connect, publicURL, listenHost string, listenPort int, cf tunnel.CloudflareSettings) {
-	origin := strings.TrimRight(strings.TrimSpace(publicURL), "/")
+	printEndpointBanner(w, config.Config{
+		Connect:       connect,
+		PublicBaseURL: publicURL,
+		ListenHost:    listenHost,
+		ListenPort:    listenPort,
+	}, listenHost, listenPort, cf)
+}
+
+func printEndpointBanner(w io.Writer, cfg config.Config, listenHost string, listenPort int, cf tunnel.CloudflareSettings) {
+	connect := cfg.Connect
+	origin := strings.TrimRight(strings.TrimSpace(cfg.PublicBaseURL), "/")
 	if origin == "" {
 		return
 	}
@@ -929,6 +1045,10 @@ func printPublicEndpointBanner(w io.Writer, connect, publicURL, listenHost strin
 	}
 	fmt.Fprintln(w, "================================================================")
 	switch {
+	case connect == "https" && cfg.HTTPSStaging:
+		fmt.Fprintln(w, "Native HTTPS Endpoint Ready (CertMagic — Let's Encrypt Staging)")
+	case connect == "https":
+		fmt.Fprintln(w, "Native HTTPS Endpoint Ready (CertMagic — Auto TLS)")
 	case connect == "cloudflare" && cf.Token != "":
 		fmt.Fprintf(w, "Cloudflare Named Tunnel Ready (%s)\n", cf.TunnelID)
 	case connect == "cloudflare" && strings.Contains(strings.ToLower(host), "trycloudflare.com"):
@@ -942,7 +1062,12 @@ func printPublicEndpointBanner(w io.Writer, connect, publicURL, listenHost strin
 	fmt.Fprintf(w, "Public Origin:   %s\n", origin)
 	fmt.Fprintf(w, "Public MCP URL:  %s/mcp\n", origin)
 	fmt.Fprintf(w, "Web Console:     %s/web\n", origin)
-	fmt.Fprintf(w, "Local HTTP:      http://%s:%d/mcp\n", listenHost, listenPort)
+	if connect == "https" {
+		fmt.Fprintf(w, "HTTPS Listen:    %s:%d (TLS-ALPN-01; port 80 optional HTTP-01)\n", listenHost, listenPort)
+		fmt.Fprintf(w, "Cert Storage:    %s\n", httpsmode.StorageDirFor(cfg.HTTPSStaging))
+	} else {
+		fmt.Fprintf(w, "Local HTTP:      http://%s:%d/mcp\n", listenHost, listenPort)
+	}
 	if connect == "cloudflare" {
 		proto := cf.Protocol
 		if proto == "" {
@@ -1075,10 +1200,20 @@ func printPassword() {
 }
 
 func pretty(cfg config.Config) string {
-	return marshalPrettyJSON(map[string]any{
+	doc := map[string]any{
 		"connect":    cfg.Connect,
 		"listenPort": cfg.ListenPort,
 		"workspace":  cfg.Workspace,
 		"language":   cfg.Language,
-	})
+	}
+	if cfg.PublicBaseURL != "" {
+		doc["publicBaseUrl"] = cfg.PublicBaseURL
+	}
+	if cfg.HTTPSStaging {
+		doc["httpsStaging"] = true
+	}
+	if cfg.ACMEEmail != "" {
+		doc["acmeEmail"] = cfg.ACMEEmail
+	}
+	return marshalPrettyJSON(doc)
 }

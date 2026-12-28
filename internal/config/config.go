@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"os/user"
@@ -13,8 +14,10 @@ import (
 )
 
 const (
-	DefaultPort = 7676
-	DefaultHold = 45_000
+	DefaultPort              = 7676
+	DefaultHTTPSPort         = 443
+	DefaultHTTPChallengePort = 80
+	DefaultHold              = 45_000
 )
 
 // ErrNotFound means config.json does not exist yet.
@@ -35,9 +38,23 @@ type Config struct {
 	ListenHost    string
 	ListenPort    int
 	PublicBaseURL string
+	HTTPSStaging  bool
+	ACMEEmail     string
 	HoldMs        int
 	Workspace     string
 	Language      string
+}
+
+// HTTPSDomain returns the normalized hostname from PublicBaseURL, or "" if unset.
+func (c Config) HTTPSDomain() string {
+	if strings.TrimSpace(c.PublicBaseURL) == "" {
+		return ""
+	}
+	parsed, err := url.Parse(c.PublicBaseURL)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(parsed.Hostname())
 }
 
 // Dir is the config directory. GEMINI_HANDS_HOME and the old GEMINI_SPACE_HOME
@@ -58,9 +75,10 @@ func Dir() string {
 	space := filepath.Join(home, ".gemini-space")
 	if _, statErr := os.Stat(hands); os.IsNotExist(statErr) {
 		if info, spaceErr := os.Stat(space); spaceErr == nil && info.IsDir() {
-			if renameErr := os.Rename(space, hands); renameErr != nil {
-				return space
+			if renameErr := os.Rename(space, hands); renameErr == nil {
+				return hands
 			}
+			return space
 		}
 	}
 	return hands
@@ -115,6 +133,9 @@ func Parse(data []byte) (Config, error) {
 		ListenHost    *string `json:"listenHost"`
 		ListenPort    *int    `json:"listenPort"`
 		PublicBaseURL *string `json:"publicBaseUrl"`
+		Domain        *string `json:"domain"`
+		HTTPSStaging  *bool   `json:"httpsStaging"`
+		ACMEEmail     *string `json:"acmeEmail"`
 		HoldMs        *int    `json:"holdMs"`
 		Workspace     *string `json:"workspace"`
 		Language      *string `json:"language"`
@@ -128,17 +149,23 @@ func Parse(data []byte) (Config, error) {
 		connect = strings.TrimSpace(*raw.Connect)
 	}
 	switch connect {
-	case "local", "tailscale", "cloudflare", "public":
+	case "local", "tailscale", "cloudflare", "public", "https":
 	default:
-		return Config{}, configErr("connect must be local, tailscale, cloudflare, or public")
+		return Config{}, configErr("connect must be local, tailscale, cloudflare, public, or https")
 	}
 
 	port := DefaultPort
+	if connect == "https" {
+		port = DefaultHTTPSPort
+	}
 	if raw.ListenPort != nil {
 		port = *raw.ListenPort
 	}
 	if port < 1 || port > 65535 {
 		return Config{}, configErr("listenPort must be from 1 to 65535")
+	}
+	if connect == "https" && port != DefaultHTTPSPort {
+		return Config{}, configErr("https mode requires listenPort 443")
 	}
 
 	listenHost := ""
@@ -149,19 +176,51 @@ func Parse(data []byte) (Config, error) {
 		}
 	}
 
-	public := ""
+	rawPublic := ""
 	if raw.PublicBaseURL != nil && strings.TrimSpace(*raw.PublicBaseURL) != "" {
-		normalized, err := normalizePublic(*raw.PublicBaseURL)
+		rawPublic = strings.TrimSpace(*raw.PublicBaseURL)
+	} else if raw.Domain != nil && strings.TrimSpace(*raw.Domain) != "" {
+		rawPublic = strings.TrimSpace(*raw.Domain)
+	}
+
+	public := ""
+	if connect == "https" {
+		if rawPublic == "" {
+			return Config{}, configErr("https mode requires a domain (for example mcp.example.com)")
+		}
+		_, normalized, err := NormalizeHTTPSDomain(rawPublic)
 		if err != nil {
 			return Config{}, err
 		}
 		public = normalized
+	} else {
+		if rawPublic != "" {
+			normalized, err := normalizePublic(rawPublic)
+			if err != nil {
+				return Config{}, err
+			}
+			public = normalized
+		}
+		if connect == "public" && public == "" {
+			return Config{}, configErr("public mode needs an https publicBaseUrl")
+		}
+		if connect != "local" && public != "" && !strings.HasPrefix(public, "https://") {
+			return Config{}, configErr("a remote publicBaseUrl must use https")
+		}
 	}
-	if connect == "public" && public == "" {
-		return Config{}, configErr("public mode needs an https publicBaseUrl")
+
+	httpsStaging := false
+	if raw.HTTPSStaging != nil {
+		httpsStaging = *raw.HTTPSStaging
 	}
-	if connect != "local" && public != "" && !strings.HasPrefix(public, "https://") {
-		return Config{}, configErr("a remote publicBaseUrl must use https")
+
+	acmeEmail := ""
+	if raw.ACMEEmail != nil && strings.TrimSpace(*raw.ACMEEmail) != "" {
+		trimmed := strings.TrimSpace(*raw.ACMEEmail)
+		if err := ValidateACMEEmail(trimmed); err != nil {
+			return Config{}, err
+		}
+		acmeEmail = trimmed
 	}
 
 	hold := DefaultHold
@@ -194,10 +253,97 @@ func Parse(data []byte) (Config, error) {
 		ListenHost:    listenHost,
 		ListenPort:    port,
 		PublicBaseURL: public,
+		HTTPSStaging:  httpsStaging,
+		ACMEEmail:     acmeEmail,
 		HoldMs:        hold,
 		Workspace:     workspace,
 		Language:      language,
 	}, nil
+}
+
+// ValidateACMEEmail performs basic sanity checks on an optional ACME contact email.
+func ValidateACMEEmail(email string) error {
+	if email == "" {
+		return nil
+	}
+	if strings.ContainsAny(email, " \t\r\n") {
+		return configErr("acmeEmail must not contain whitespace")
+	}
+	local, domain, ok := strings.Cut(email, "@")
+	if !ok || local == "" || domain == "" || strings.Contains(domain, "@") || !strings.Contains(domain, ".") {
+		return configErr("acmeEmail %q is not a valid email address", email)
+	}
+	return nil
+}
+
+// NormalizeHTTPSDomain validates a bare domain (mcp.example.com) or https URL
+// (https://mcp.example.com) for native ACME HTTPS mode and returns (domain, "https://"+domain).
+func NormalizeHTTPSDomain(value string) (string, string, error) {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return "", "", configErr("https mode requires a domain (for example mcp.example.com)")
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "http://") {
+		return "", "", configErr("https mode domain must not use http://; enter a domain like mcp.example.com")
+	}
+	candidate := trimmed
+	if !strings.Contains(candidate, "://") {
+		candidate = "https://" + candidate
+	}
+	parsed, err := url.Parse(candidate)
+	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" {
+		return "", "", configErr("invalid HTTPS domain %q (expected e.g. mcp.example.com)", value)
+	}
+	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", "", configErr("domain must not include a user, query, or fragment")
+	}
+	cleanPath := strings.TrimRight(parsed.Path, "/")
+	if cleanPath != "" && cleanPath != "/mcp" {
+		return "", "", configErr("domain path must be empty or /mcp")
+	}
+	if p := parsed.Port(); p != "" && p != "443" {
+		return "", "", configErr("https mode requires standard port 443, got :%s", p)
+	}
+	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+	if strings.Contains(host, "*") {
+		return "", "", configErr("wildcard domain %q is not supported without DNS API credentials; use an exact domain like mcp.example.com", value)
+	}
+	if net.ParseIP(host) != nil {
+		return "", "", configErr("https mode requires a DNS domain name, not an IP address (%s)", host)
+	}
+	if host == "localhost" || !strings.Contains(host, ".") {
+		return "", "", configErr("https mode requires a public domain name (for example mcp.example.com), got %q", host)
+	}
+	if !isValidDNSName(host) {
+		return "", "", configErr("invalid DNS hostname %q", host)
+	}
+	return host, "https://" + host, nil
+}
+
+func isValidDNSName(host string) bool {
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			ch := label[i]
+			if !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // ExpandWorkspace resolves ~, environment variables ($VAR, ${VAR}, and %VAR%),
@@ -259,7 +405,7 @@ func expandWorkspaceEnv(text string) string {
 				} else {
 					out.WriteString(s[i : i+end+3])
 				}
-				i += end + 3
+				i = end + 3
 				continue
 			}
 			out.WriteByte(s[i])

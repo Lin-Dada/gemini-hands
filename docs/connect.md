@@ -10,18 +10,19 @@ Gemini Hands always listens on this machine. Gemini on the web reaches it throug
 
 <p align="center"><img src="./modes.svg" alt="local, tailscale, cloudflare, and public connection modes"></p>
 
-Default port: `7676`. `public` listens on `0.0.0.0`; the other modes listen on `127.0.0.1` unless you set `listenHost`.
+Default port: `7676` (`https` mode uses port `443`). `public` and `https` listen on `0.0.0.0`; the other modes listen on `127.0.0.1` unless you set `listenHost`.
 
-You do not need to buy a domain. Tailscale Funnel and Cloudflare quick tunnels already give Gemini an HTTPS hostname.
+You do not need to buy a domain. Tailscale Funnel and Cloudflare quick tunnels already give Gemini an HTTPS hostname; if you run on a Linux server with a public IP and your own domain, `https` mode serves TLS directly from the single binary via embedded CertMagic.
 
-## Four connection modes
+## Five connection modes
 
-| Mode | `connect` | Gemini on the web | Who opens the tunnel |
+| Mode | `connect` | Gemini on the web | Who terminates HTTPS |
 |---|---|---|---|
 | This machine only | `local` | cannot connect | none. Use `http://127.0.0.1:7676/mcp` or stdio |
 | Tailscale Funnel | `tailscale` | `https://machine.ts.net/mcp` | `serve` runs `tailscale funnel --bg --yes <port>` |
 | Cloudflare tunnel | `cloudflare` | `https://xxxx.trycloudflare.com/mcp` or your domain | `serve` runs `cloudflared` (quick or named tunnel) |
 | Existing public HTTPS | `public` | your `https://domain/mcp` | your reverse proxy forwards 443 |
+| Native public HTTPS | `https` | your `https://domain/mcp` | built-in CertMagic on port 443 (auto-issue & auto-renew) |
 
 ### local
 
@@ -87,6 +88,96 @@ Nginx, Caddy, or a cloud load balancer already terminates TLS. Gemini Hands list
 ```bash
 gemini-hands init --connect public --public-url https://space.example.com --port 7676
 gemini-hands serve
+```
+
+### https (Native Public HTTPS + Embedded CertMagic)
+
+Designed for a Linux server with a public IP and your own domain: a single Go binary listens directly on `0.0.0.0:443` without Nginx, Caddy, Cloudflare Tunnel, Tailscale, or DNS provider API keys.
+
+- **Ports & ACME validation**: **Port 443 is mandatory** (handles `TLS-ALPN-01` validation and serves HTTPS; fails immediately if port 443 is busy or permission-denied — automatic port shifting and plain HTTP fallback are disabled). **Port 80 is optional** (when available, answers ACME `HTTP-01` challenges only and exposes zero business endpoints; if busy, falls back automatically to port 443 `TLS-ALPN-01`).
+- **Config vs. issuance boundary**: `init`, **Save only** in `setup`, and read-only `doctor` / `status` **never** contact Let's Encrypt; certificates are obtained only when `serve` (or **Save & start**) runs.
+- **Persistence & Staging isolation**: Certificates live under `~/.gemini-hands/certmagic/production/` (or `~/.gemini-hands/certmagic/staging/` when `--staging` is enabled), and recent issuance/renewal status is recorded in `~/.gemini-hands/https-status.json` (`0600`). Restarts, binary upgrades, and workspace updates reuse valid on-disk certificates and renew automatically in the background.
+
+#### 1. DNS & Firewall Preparation (Tencent Cloud DNSPod Example)
+
+1. In Tencent Cloud DNSPod (or any DNS provider), select your zone (e.g. `example.com`) and add an `A` (or `AAAA`) record: Host=`mcp`, Value=`<server-public-ip>`, TTL=`600`.
+2. Keep DNS-only mode (do not enable CDN or TLS proxy termination) and allow inbound TCP `443` (and optional TCP `80`) in your cloud security group and host firewall (`ufw` / `firewalld`).
+
+#### 2. Interactive Wizard or Non-Interactive CLI Setup
+
+```bash
+# Option A: Interactive 3-step TUI wizard (Environment check -> Domain & DNSPod guide -> DNS check)
+./gemini-hands setup
+
+# Option B: Non-interactive CLI (test with --staging first to avoid Let's Encrypt rate limits)
+./gemini-hands init --connect https --domain mcp.example.com --workspace /srv/workspace --staging
+./gemini-hands doctor
+
+# Switch to production CA and start
+./gemini-hands config set staging=false
+./gemini-hands serve
+```
+
+#### 3. Linux Production Deployment (Non-Root User + `setcap` + `systemd`)
+
+Never run Gemini Hands as `root` (otherwise `run_command` executes as root). Run under a dedicated unprivileged user and grant `cap_net_bind_service`:
+
+```bash
+# 1. Create dedicated user and workspace
+sudo useradd --system --create-home --home-dir /var/lib/gemini-hands --shell /bin/bash gemini-hands
+sudo mkdir -p /srv/workspace
+sudo chown -R gemini-hands:gemini-hands /srv/workspace /var/lib/gemini-hands
+
+# 2. Install binary with 0750 group-restricted execute permissions and grant low-port capability
+sudo install -o root -g gemini-hands -m 0750 ./gemini-hands-linux-amd64 /usr/local/bin/gemini-hands
+sudo setcap 'cap_net_bind_service=+ep' /usr/local/bin/gemini-hands
+# Note: Re-run `sudo setcap` whenever you replace /usr/local/bin/gemini-hands with an updated binary.
+
+# 3. Initialize configuration without starting
+sudo -u gemini-hands GEMINI_HANDS_HOME=/var/lib/gemini-hands/.gemini-hands \
+  /usr/local/bin/gemini-hands init --connect https --domain mcp.example.com --workspace /srv/workspace
+```
+
+Create `/etc/systemd/system/gemini-hands.service`:
+
+```ini
+[Unit]
+Description=Gemini Hands MCP Server (Native HTTPS)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=gemini-hands
+Group=gemini-hands
+WorkingDirectory=/srv/workspace
+Environment=HOME=/var/lib/gemini-hands
+Environment=GEMINI_HANDS_HOME=/var/lib/gemini-hands/.gemini-hands
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ExecStart=/usr/local/bin/gemini-hands serve
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Enable, inspect, migrate, or roll back:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now gemini-hands
+
+# Logs, read-only certificate diagnostics, and MCP endpoint URL
+sudo journalctl -u gemini-hands -f
+sudo -u gemini-hands GEMINI_HANDS_HOME=/var/lib/gemini-hands/.gemini-hands /usr/local/bin/gemini-hands status
+sudo -u gemini-hands GEMINI_HANDS_HOME=/var/lib/gemini-hands/.gemini-hands /usr/local/bin/gemini-hands url
+
+# Server migration: copy ~/.gemini-hands (preserving 0700/0600 permissions on auth.json, oauth.json, certmagic/) to the new host
+# Rollback: switch back to cloudflare / public / tailscale / local at any time
+sudo -u gemini-hands GEMINI_HANDS_HOME=/var/lib/gemini-hands/.gemini-hands /usr/local/bin/gemini-hands config set connect=cloudflare
 ```
 
 ## Connect Gemini on the web

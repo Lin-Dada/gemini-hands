@@ -1,6 +1,12 @@
 package instance
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/luckfu/gemini-hands/internal/config"
+)
 
 func TestParseTasklistCSV(t *testing.T) {
 	csvHit := "\"gemini-hands-windows-x86_64.exe\",\"4321\",\"Console\",\"1\",\"18,432 K\"\r\n"
@@ -41,5 +47,29 @@ Active Connections
 	}
 	if got := parseNetstatListenerPID(sample, 9999); got != 0 {
 		t.Fatalf("port 9999 PID = %d, want 0", got)
+	}
+}
+
+func TestInspectIsReadOnlyOnStaleRecord(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("GEMINI_HANDS_HOME", dir)
+	t.Setenv("GEMINI_SPACE_HOME", "")
+
+	staleFile := filepath.Join(dir, "http.json")
+	if err := os.WriteFile(staleFile, []byte(`{"pid":999999,"listenHost":"0.0.0.0","listenPort":59999,"mcpUrls":["https://mcp.example.com/mcp"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{Connect: "https", ListenPort: 59999, PublicBaseURL: "https://mcp.example.com"}
+	if got := Inspect(&cfg); got != nil {
+		t.Fatalf("expected nil for dead pid, got %+v", got)
+	}
+	if _, err := os.Stat(staleFile); err != nil {
+		t.Fatalf("Inspect must remain strictly read-only, but http.json was removed: %v", err)
+	}
+	if got := Find(&cfg); got != nil {
+		t.Fatalf("expected nil for dead pid in Find, got %+v", got)
+	}
+	if _, err := os.Stat(staleFile); !os.IsNotExist(err) {
+		t.Fatalf("expected Find to clean stale http.json, err=%v", err)
 	}
 }

@@ -48,8 +48,11 @@ When `config.json` already exists, `gemini-hands serve` starts the server and sk
 
 | Flag | Meaning |
 |---|---|
-| `--port` | HTTP listen port (default 7676) |
-| `--listen-host` | HTTP listen address |
+| `--port` | HTTP listen port (default 7676; fixed at 443 in `https` mode) |
+| `--listen-host` | HTTP/HTTPS listen address |
+| `--domain` | Public domain name for `https` mode (e.g. `mcp.example.com`) |
+| `--staging` | Use Let's Encrypt Staging CA in `https` mode |
+| `--acme-email` | Optional ACME contact email in `https` mode |
 | `--stdio` | Same as `gemini-hands stdio` |
 | `--setup` | Open the setup UI, then start |
 | `--cf-token` | Cloudflare Named Tunnel token (`CLOUDFLARE_TUNNEL_TOKEN`) |
@@ -57,7 +60,7 @@ When `config.json` already exists, `gemini-hands serve` starts the server and sk
 | `--proxy` | Outbound proxy for `cloudflared` |
 | `--bearer-token` | Static Bearer token accepted on `/mcp` alongside OAuth |
 
-`init` accepts `--connect`, `--public-url`, `--port`, `--listen-host`, `--workspace`, `--language`, `--cf-token`, `--cf-token-stdin`, `--cf-protocol`, `--cf-proxy`, and `--bearer-token`.
+`init` accepts `--connect`, `--domain`, `--public-url`, `--staging`, `--acme-email`, `--port`, `--listen-host`, `--workspace`, `--language`, `--cf-token`, `--cf-token-stdin`, `--cf-protocol`, `--cf-proxy`, and `--bearer-token`.
 
 `gemini-hands stdio --help` and `gemini-hands serve --help` print those flags.
 
@@ -74,7 +77,7 @@ gemini-hands config set workspace=~/project connect=local
 gemini-hands config set language=zh
 ```
 
-Keys for `config set`: `connect`, `port`, `workspace`, `public-url`, `listen-host`, `hold-ms`, `language`, `cf-token`, `cf-protocol`, `cf-proxy`, `bearer-token`. Switching `connect` clears the old public URL so Tailscale / Cloudflare can request a new one.
+Keys for `config set`: `connect`, `domain`, `staging`, `acme-email`, `port`, `workspace`, `public-url`, `listen-host`, `hold-ms`, `language`, `cf-token`, `cf-protocol`, `cf-proxy`, `bearer-token`. Switching `connect` clears the old public URL so Tailscale / Cloudflare can request a new one.
 
 A running server does not pick up new config by itself:
 
@@ -88,6 +91,7 @@ One-shot write (replaces the whole file, does not merge):
 ```bash
 gemini-hands init --connect cloudflare --port 7676 --workspace ~
 gemini-hands init --connect public --public-url https://space.example.com --port 7676
+gemini-hands init --connect https --domain mcp.example.com --workspace ~/project
 ```
 
 ## Configuration files
@@ -96,11 +100,13 @@ Files live in `~/.gemini-hands/` (`GEMINI_HANDS_HOME` overrides). If only `~/.ge
 
 | File | Contents |
 |---|---|
-| `config.json` | Mode, port, workspace, public URL, language |
+| `config.json` | Mode, port, workspace, public URL, HTTPS staging/email, language |
 | `auth.json` | Owner password `ownerToken` |
 | `oauth.json` | Persisted OAuth clients and tokens (survives restarts, mode `0600`) |
+| `certmagic/` | CertMagic TLS certificates, private keys, and ACME account state (`production/` and `staging/`) |
+| `https-status.json` | Latest `https` certificate issuance/renewal state and error details (mode `0600`) |
 | `cloudflare.json` | Optional Cloudflare Named Tunnel token, protocol, proxy, and Bearer token (`0600`) |
-| `http.json` | Running HTTP process (written on start, removed on exit) |
+| `http.json` | Running HTTP/HTTPS process (written on start, removed on exit) |
 | `cloudflared.log` | Cloudflare tunnel log |
 | `tailscale.log` | Funnel log |
 | `audit.jsonl` | JSONL tool audit, mode `0600`. At 5 MiB it rotates to `audit.jsonl.1`. On by default |
@@ -109,10 +115,12 @@ Files live in `~/.gemini-hands/` (`GEMINI_HANDS_HOME` overrides). If only `~/.ge
 
 | Field | Meaning | Default |
 |---|---|---|
-| `connect` | `local` / `tailscale` / `cloudflare` / `public` | required |
-| `listenPort` | Local port | `7676` |
-| `listenHost` | Usually omit. `public` defaults to `0.0.0.0`, others `127.0.0.1` | `null` |
-| `publicBaseUrl` | HTTPS origin, no `/mcp`. Tailscale / Cloudflare may be empty | `null` |
+| `connect` | `local` / `tailscale` / `cloudflare` / `public` / `https` | required |
+| `listenPort` | Listen port (fixed at `443` in `https` mode) | `7676` |
+| `listenHost` | Usually omit. `public` and `https` default to `0.0.0.0`, others `127.0.0.1` | `null` |
+| `publicBaseUrl` | HTTPS origin, no `/mcp`. Required in `https` / `public`; optional in Tailscale / Cloudflare | `null` |
+| `httpsStaging` | Use Let's Encrypt Staging CA in `https` mode | `false` |
+| `acmeEmail` | Optional ACME contact email in `https` mode | `null` |
 | `workspace` | Starting directory for `run_command` | home |
 | `holdMs` | How long to wait before returning a task id | `45000` (500–55000) |
 | `language` | `zh` or `en` for UI and terminal copy | `en` |

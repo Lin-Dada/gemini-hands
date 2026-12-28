@@ -70,14 +70,17 @@ func httpInfo(rt *runtime.Runtime, connect, publicBase, host string, port int) s
 	if connect == "" {
 		connect = "local"
 	}
-	local := fmt.Sprintf("http://127.0.0.1:%d/mcp", port)
+	localMcp := jsontext.Quote(fmt.Sprintf("http://127.0.0.1:%d/mcp", port))
+	if connect == "https" {
+		localMcp = "null"
+	}
 	publicMcp := "null"
 	if strings.TrimSpace(publicBase) != "" {
 		publicMcp = jsontext.Quote(strings.TrimRight(publicBase, "/") + "/mcp")
 	}
 	return "{" +
 		`"connect":` + jsontext.Quote(connect) + `,` +
-		`"localMcp":` + jsontext.Quote(local) + `,` +
+		`"localMcp":` + localMcp + `,` +
 		`"publicMcp":` + publicMcp + `,` +
 		`"workspace":` + jsontext.Quote(rt.Workspace) + `,` +
 		`"sandbox":` + jsontext.Quote(rt.SandboxMode()) + `,` +
@@ -108,7 +111,11 @@ func HandlerWith(rt *runtime.Runtime, opt Options) http.Handler {
 		opt.Connect = "local"
 	}
 	if opt.ListenPort == 0 {
-		opt.ListenPort = 7676
+		if opt.Connect == "https" {
+			opt.ListenPort = config.DefaultHTTPSPort
+		} else {
+			opt.ListenPort = config.DefaultPort
+		}
 	}
 	base := "http://127.0.0.1:" + fmt.Sprint(opt.ListenPort)
 	if opt.PublicBase != "" {
@@ -295,6 +302,7 @@ func Listen(ctx context.Context, rt *runtime.Runtime, handler http.Handler, host
 		Addr:              fmt.Sprintf("%s:%d", host, port),
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 	errCh := make(chan error, 1)
 	go func() {

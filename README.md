@@ -65,6 +65,7 @@ make build
 |---|---|---|
 | Tailscale Funnel | `tailscale` | Fixed `https://machine.ts.net/mcp` |
 | Cloudflare | `cloudflare` | Temporary `https://xxxx.trycloudflare.com/mcp` (hostname changes each start). A Named Tunnel can keep a stable URL |
+| Native public HTTPS | `https` | Your `https://domain/mcp` (single binary on port 443, embedded CertMagic auto-TLS) |
 | This machine only | `local` | Cannot connect. Use `http://127.0.0.1:7676/mcp` or stdio |
 | Your HTTPS proxy | `public` | Your `https://domain/mcp` |
 
@@ -167,7 +168,7 @@ More cases: [docs/connect.md](docs/connect.md#troubleshooting).
 
 | Doc | Contents |
 |---|---|
-| [Connect Gemini](docs/connect.md) | Four connection modes, Tailscale Funnel first-time approval, Cloudflare quick/named tunnels, Gemini connector notes, audit page |
+| [Connect Gemini](docs/connect.md) | Five connection modes, native HTTPS + systemd deployment, Tailscale Funnel first-time approval, Cloudflare quick/named tunnels, audit page |
 | [Tools](docs/tools.md) | Full MCP tool catalog, Code Mode, session memory, plans, workspace index |
 | [Security](docs/security.md) | Workspace isolation, Seatbelt / bubblewrap / WSL, home-secrets opt-in, destructive-command guard, OAuth, CORS, request logging |
 | [CLI reference](docs/reference.md) | Commands, flags, config schema, environment variables, process and ports |

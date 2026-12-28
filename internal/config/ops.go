@@ -32,7 +32,7 @@ func (c Config) ToJSON() map[string]any {
 	if c.PublicBaseURL != "" {
 		public = c.PublicBaseURL
 	}
-	return map[string]any{
+	doc := map[string]any{
 		"connect":       c.Connect,
 		"listenHost":    host,
 		"listenPort":    c.ListenPort,
@@ -41,6 +41,13 @@ func (c Config) ToJSON() map[string]any {
 		"workspace":     c.Workspace,
 		"language":      c.Language,
 	}
+	if c.HTTPSStaging {
+		doc["httpsStaging"] = true
+	}
+	if c.ACMEEmail != "" {
+		doc["acmeEmail"] = c.ACMEEmail
+	}
+	return doc
 }
 
 // Write stores config.json as mode 0600.
@@ -74,44 +81,71 @@ func writeSecret(path string, data []byte) error {
 
 // ResolveEndpoint builds listen addresses and the MCP URL list.
 func ResolveEndpoint(cfg Config) Endpoint {
+	port := cfg.ListenPort
+	if cfg.Connect == "https" && port == 0 {
+		port = DefaultHTTPSPort
+	}
 	host := cfg.ListenHost
 	if host == "" {
-		if cfg.Connect == "public" {
+		if cfg.Connect == "public" || cfg.Connect == "https" {
 			host = "0.0.0.0"
 		} else {
 			host = "127.0.0.1"
 		}
 	}
-	local := "http://127.0.0.1:" + itoa(cfg.ListenPort)
-	urls := []string{local + "/mcp"}
-	if cfg.PublicBaseURL != "" {
-		urls = append(urls, strings.TrimRight(cfg.PublicBaseURL, "/")+"/mcp")
+
+	var local string
+	var urls []string
+	if cfg.Connect == "https" {
+		// Native HTTPS serves TLS directly on port 443; never emit a broken http://127.0.0.1:443/mcp URL.
+		if cfg.PublicBaseURL != "" {
+			urls = []string{strings.TrimRight(cfg.PublicBaseURL, "/") + "/mcp"}
+		}
+	} else {
+		local = "http://127.0.0.1:" + itoa(port)
+		urls = []string{local + "/mcp"}
+		if cfg.PublicBaseURL != "" {
+			urls = append(urls, strings.TrimRight(cfg.PublicBaseURL, "/")+"/mcp")
+		}
 	}
-	hosts := map[string]struct{}{
-		"localhost": {}, "127.0.0.1": {}, "::1": {},
-		"localhost:*": {}, "127.0.0.1:*": {}, "[::1]:*": {},
+
+	hosts := map[string]struct{}{}
+	origins := map[string]struct{}{
+		"https://gemini.google.com": {},
 	}
-	if host != "0.0.0.0" && host != "::" {
+	if cfg.Connect != "https" {
+		hosts["localhost"] = struct{}{}
+		hosts["127.0.0.1"] = struct{}{}
+		hosts["::1"] = struct{}{}
+		hosts["localhost:*"] = struct{}{}
+		hosts["127.0.0.1:*"] = struct{}{}
+		hosts["[::1]:*"] = struct{}{}
+		origins["http://127.0.0.1:*"] = struct{}{}
+		origins["http://localhost:*"] = struct{}{}
+		origins["http://[::1]:*"] = struct{}{}
+	}
+	if host != "0.0.0.0" && host != "::" && cfg.Connect != "https" {
 		hosts[host] = struct{}{}
 		hosts[host+":*"] = struct{}{}
-	}
-	origins := map[string]struct{}{
-		"http://127.0.0.1:*": {}, "http://localhost:*": {}, "http://[::1]:*": {},
-		"https://gemini.google.com": {},
 	}
 	if cfg.PublicBaseURL != "" {
 		parsed, err := url.Parse(cfg.PublicBaseURL)
 		if err == nil && parsed.Hostname() != "" {
 			hosts[parsed.Hostname()] = struct{}{}
-			hosts[parsed.Hostname()+":*"] = struct{}{}
-			origins[cfg.PublicBaseURL] = struct{}{}
-			origins[parsed.Scheme+"://"+parsed.Hostname()+":*"] = struct{}{}
+			if cfg.Connect == "https" {
+				hosts[parsed.Hostname()+":443"] = struct{}{}
+				origins[cfg.PublicBaseURL] = struct{}{}
+			} else {
+				hosts[parsed.Hostname()+":*"] = struct{}{}
+				origins[cfg.PublicBaseURL] = struct{}{}
+				origins[parsed.Scheme+"://"+parsed.Hostname()+":*"] = struct{}{}
+			}
 		}
 	}
 	return Endpoint{
 		Connect:        cfg.Connect,
 		ListenHost:     host,
-		ListenPort:     cfg.ListenPort,
+		ListenPort:     port,
 		LocalBaseURL:   local,
 		PublicBaseURL:  cfg.PublicBaseURL,
 		MCPURLs:        urls,
@@ -124,15 +158,43 @@ func ResolveEndpoint(cfg Config) Endpoint {
 func ApplyUpdates(cfg Config, updates map[string]any) (Config, error) {
 	raw := cfg.ToJSON()
 	connectChanged := false
-	if next, ok := updates["connect"]; ok && stringify(next) != cfg.Connect {
-		connectChanged = true
+	nextConnect := cfg.Connect
+	if next, ok := updates["connect"]; ok {
+		nextConnect = stringify(next)
+		if nextConnect != cfg.Connect {
+			connectChanged = true
+		}
 	}
 	for key, value := range updates {
-		raw[key] = value
+		if key == "domain" {
+			key = "publicBaseUrl"
+		}
+		if value == nil {
+			delete(raw, key)
+			raw[key] = nil
+		} else {
+			raw[key] = value
+		}
 	}
 	if connectChanged {
-		if _, ok := updates["publicBaseUrl"]; !ok {
-			raw["publicBaseUrl"] = nil
+		_, hasPublic := updates["publicBaseUrl"]
+		_, hasDomain := updates["domain"]
+		if !hasPublic && !hasDomain {
+			// Keep an existing https://domain when switching between public and https; clear otherwise.
+			if !((cfg.Connect == "public" && nextConnect == "https") || (cfg.Connect == "https" && nextConnect == "public")) {
+				raw["publicBaseUrl"] = nil
+			}
+		}
+		if _, hasPort := updates["listenPort"]; !hasPort {
+			if nextConnect == "https" {
+				raw["listenPort"] = DefaultHTTPSPort
+			} else if cfg.Connect == "https" && cfg.ListenPort == DefaultHTTPSPort {
+				raw["listenPort"] = DefaultPort
+			}
+		}
+	} else if nextConnect == "https" {
+		if _, hasPort := updates["listenPort"]; !hasPort {
+			raw["listenPort"] = DefaultHTTPSPort
 		}
 	}
 	if stringify(raw["connect"]) == "local" {
@@ -143,6 +205,12 @@ func ApplyUpdates(cfg Config, updates map[string]any) (Config, error) {
 	}
 	if stringify(raw["listenHost"]) == "" {
 		raw["listenHost"] = nil
+	}
+	if b, ok := raw["httpsStaging"].(bool); ok && !b {
+		delete(raw, "httpsStaging")
+	}
+	if stringify(raw["acmeEmail"]) == "" {
+		delete(raw, "acmeEmail")
 	}
 	encoded, err := json.Marshal(raw)
 	if err != nil {
@@ -155,6 +223,9 @@ var setKeys = map[string]string{
 	"connect": "connect", "port": "listenPort", "listenport": "listenPort", "listen-port": "listenPort",
 	"host": "listenHost", "listenhost": "listenHost", "listen-host": "listenHost",
 	"url": "publicBaseUrl", "publicurl": "publicBaseUrl", "public-url": "publicBaseUrl",
+	"domain": "domain",
+	"staging": "httpsStaging", "https-staging": "httpsStaging", "httpsstaging": "httpsStaging", "https_staging": "httpsStaging",
+	"acme-email": "acmeEmail", "acmeemail": "acmeEmail", "acme_email": "acmeEmail",
 	"workspace": "workspace", "hold": "holdMs", "holdms": "holdMs", "hold-ms": "holdMs",
 	"language": "language", "lang": "language", "locale": "language",
 }
@@ -175,7 +246,7 @@ func ParseSetPairs(pairs []string) (map[string]any, error) {
 		field, ok := setKeys[strings.ToLower(strings.TrimSpace(key))]
 		if !ok {
 			return nil, configErr("%s", i18n.T("err.unknown_key", map[string]any{
-				"key": key, "known": "connect, hold-ms, language, listen-host, port, public-url, workspace",
+				"key": key, "known": "acme-email, connect, domain, hold-ms, language, listen-host, port, public-url, staging, workspace",
 			}))
 		}
 		coerced, err := coerce(field, value)
@@ -196,7 +267,17 @@ func coerce(field, value string) (any, error) {
 		}
 		return n, nil
 	}
-	if (field == "publicBaseUrl" || field == "listenHost") && text == "" {
+	if field == "httpsStaging" {
+		switch strings.ToLower(text) {
+		case "true", "1", "yes", "on":
+			return true, nil
+		case "false", "0", "no", "off", "":
+			return false, nil
+		default:
+			return nil, configErr("staging must be true or false, got %q", value)
+		}
+	}
+	if (field == "publicBaseUrl" || field == "domain" || field == "listenHost" || field == "acmeEmail") && text == "" {
 		return nil, nil
 	}
 	return text, nil
